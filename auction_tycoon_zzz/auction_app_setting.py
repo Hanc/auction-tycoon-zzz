@@ -73,6 +73,11 @@ class AuctionSettingsFlyout(AppSettingFlyout):
                 icon='', title='显示悬浮估价看板', content='在游戏左上角显示估价、限价与剩余次数',
                 margins=self.card_margins,
             ),
+            'save_debug_images': SwitchSettingCard(
+                icon='', title='保存对局过程调试图',
+                content='开启后额外保存线索过程帧与终拍盘面图到 matches/media/；关闭可大幅减小体积并加快推演加载',
+                margins=self.card_margins,
+            ),
         }
         self.cards['clue_budget'] = SpinBoxSettingCard(
             icon='', title='每局线索预算', maximum=100_000_000, step=5_000, margins=self.card_margins,

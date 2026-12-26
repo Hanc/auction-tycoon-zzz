@@ -114,8 +114,11 @@ def _atlas_matches(crop: np.ndarray, grade: str, width: int, height: int,
     yield from _match_atlas_arrays(crop, arrays, grade, width, height, min_features, min_matches)
 
 
+MAX_CROPS_PER_TAG = 5
+
+
 def collect_reconciled_crops(
-    data_dir: Path | None, *, apply_reviews: bool = True,
+    data_dir: Path | None, *, apply_reviews: bool = True, max_per_tag: int = MAX_CROPS_PER_TAG,
 ) -> tuple[CropReference, ...]:
     """Return crop paths and effective labels. A reviewed cell can veto or replace its archival label."""
     if data_dir is None:
@@ -142,6 +145,8 @@ def collect_reconciled_crops(
         stamp = str(row.get('stamp') or '')
         if stamp:
             latest[stamp] = row
+    tag_counts: dict[str, int] = {}
+    ordered_items: list[tuple[bool, str, dict, dict]] = []
     for stamp, row in latest.items():
         residual = row.get('residual')
         if row.get('reconciled') is not True or type(residual) not in (int, float) or residual != 0:
@@ -155,21 +160,34 @@ def collect_reconciled_crops(
             if grade not in ('Z', 'S', 'A', 'B', 'C') or not category or not price or not w or not h:
                 continue
             cell = stamp, item['row'], item['col']
-            if cell in reviews:
-                label = reviews[cell]
-                if label is None or label[2:4] != (int(w), int(h)) or cell in seen_reviewed_cells:
-                    continue
-            else:
-                if item.get('ambiguous'):
-                    continue
-                label = grade, category, int(w), int(h), int(price)
-            tag = f'{grade}_{category}_{w}x{h}_{price}'
-            crop_path = crops_root / tag / f'{stamp}_r{cell[1]}c{cell[2]}.png'
-            if crop_path.is_file() and crop_path not in seen_paths:
-                seen_paths.add(crop_path)
-                if cell in reviews:
-                    seen_reviewed_cells.add(cell)
-                entries.append((crop_path, *label))
+            ordered_items.append((cell in reviews, stamp, row, item))
+    # 审阅样本优先，其次按时间戳倒序优先保留最新局；同一标签封顶防止特征库无限膨胀。
+    ordered_items.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    for is_reviewed, stamp, _row, item in ordered_items:
+        grade = item['grade']
+        category = item['category']
+        price = item['price']
+        w = item['width']
+        h = item['height']
+        cell = stamp, item['row'], item['col']
+        if is_reviewed:
+            label = reviews[cell]
+            if label is None or label[2:4] != (int(w), int(h)) or cell in seen_reviewed_cells:
+                continue
+        else:
+            if item.get('ambiguous'):
+                continue
+            label = grade, category, int(w), int(h), int(price)
+        tag = f'{grade}_{category}_{w}x{h}_{price}'
+        if max_per_tag > 0 and tag_counts.get(tag, 0) >= max_per_tag:
+            continue
+        crop_path = crops_root / tag / f'{stamp}_r{cell[1]}c{cell[2]}.png'
+        if crop_path.is_file() and crop_path not in seen_paths:
+            seen_paths.add(crop_path)
+            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+            if is_reviewed:
+                seen_reviewed_cells.add(cell)
+            entries.append((crop_path, *label))
     return tuple(entries)
 
 

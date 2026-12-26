@@ -39,11 +39,13 @@ def last_active_trial(history, entry):
 class MatchRecorder:
     """自动记录单局拍卖的线索选择、扣费退款、盘面估价、终拍报价与结算结果。"""
 
-    def __init__(self, limits: Limits, *, asset_revisions: dict | None = None) -> None:
+    def __init__(self, limits: Limits, *, asset_revisions: dict | None = None,
+                 save_debug_images: bool = False) -> None:
         self.began_at = datetime.now()
         self.stamp = self.began_at.strftime('%Y%m%d_%H%M%S')
         self.limits = asdict(limits)
         self.asset_revisions = dict(asset_revisions or {})
+        self.save_debug_images = bool(save_debug_images)
         self.rounds_reached: set[int] = set()
         self.round_snapshots: list[dict] = []
         self._primary_rounds: set[int] = set()
@@ -489,6 +491,8 @@ class MatchRecorder:
 
     def record_terminal_board_crop(self, screenshot: np.ndarray, source: int) -> None:
         """Retain the first and latest independently read terminal board, for local blind review."""
+        if not self.save_debug_images:
+            return
         crop = board_crop(screenshot)
         if crop is None or source in self._terminal_tiles:
             return
@@ -568,7 +572,7 @@ class MatchRecorder:
     def rival_max_bid(self) -> int | None:
         return max((row['amount'] for row in self.rival_bids), default=None)
 
-    def _build_payload(self) -> dict:
+    def _build_payload(self, *, include_media: bool = True) -> dict:
         rival_max = self.rival_max_bid()
         actual = self.settlement.get('blind_box_value') if self.settlement else None
         rival_trace = []
@@ -603,7 +607,7 @@ class MatchRecorder:
             'clue_events': self.clue_events,
             'clue_settlements': self.clue_settlements,
             'clue_actions': self.clue_actions,
-            'clue_frame_windows': self.clue_frames.windows,
+            'clue_frame_windows': self.clue_frames.windows if include_media else [],
             'valuation_history': self.valuation_history,
             'highest_bindings': self.highest_bindings,
             'snipe_events': self.snipe_events,
@@ -612,7 +616,7 @@ class MatchRecorder:
             'fact_raw_tokens': self.fact_raw_tokens,
             'fact_display_precision': self.fact_display_precision,
             'final_snapshots': self.final_snapshots,
-            'terminal_board_images': self._terminal_board_images(),
+            'terminal_board_images': self._terminal_board_images() if include_media else [],
             'final_decisions': self.final_decisions,
             'our_bids': self.our_bids,
             'rival_bids': rival_trace,
@@ -627,7 +631,20 @@ class MatchRecorder:
         matches_dir = data_dir / 'matches'
         matches_dir.mkdir(parents=True, exist_ok=True)
         out = matches_dir / f'{self.stamp}.json'
-        payload = self._build_payload()
+        payload = self._build_payload(include_media=False)
+        if self.save_debug_images and (self.clue_frames.windows or self._terminal_tiles):
+            media_dir = matches_dir / 'media'
+            media_dir.mkdir(parents=True, exist_ok=True)
+            media_name = f'{self.stamp}_media.json'
+            media_payload = {
+                'match_id': self.stamp,
+                'clue_frame_windows': self.clue_frames.windows,
+                'terminal_board_images': self._terminal_board_images(),
+            }
+            (media_dir / media_name).write_text(
+                json.dumps(media_payload, ensure_ascii=False), encoding='utf-8',
+            )
+            payload['media_file'] = f'media/{media_name}'
         # Keep sampling off the bid and clue decision paths.
         payload['tier_trial'] = final_trial(self.final_snapshots)
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')

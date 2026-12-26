@@ -37,6 +37,10 @@ class AuctionConfig(ApplicationConfig):
         return value if value in ('vip', 'mid') else 'vip'
 
     @property
+    def save_debug_images(self) -> bool:
+        return self.get('save_debug_images', False) is True
+
+    @property
     def zzz_enabled(self) -> bool:
         return self.get('zzz_enabled', True) is True
 

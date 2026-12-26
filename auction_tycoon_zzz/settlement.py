@@ -558,6 +558,10 @@ def reconcile_settlement(
     return replace(summary, reconciled=False, residual=gap)
 
 
+MAX_CROPS_PER_TAG = 5
+MAX_RECONCILED_SETTLEMENT_IMAGES = 100
+
+
 def _write_reconciled_crops(data_dir: Path, stamp: str, image: np.ndarray, items: tuple[SettlementItem, ...]) -> None:
     crops_root = data_dir / 'crops'
     for item in items:
@@ -571,19 +575,65 @@ def _write_reconciled_crops(data_dir: Path, stamp: str, image: np.ndarray, items
         tag = f'{item.grade}_{item.category or "unknown"}_{item.width}x{item.height}_{item.price or 0}'
         crop_dir = crops_root / tag
         crop_dir.mkdir(parents=True, exist_ok=True)
+        out_path = crop_dir / f'{stamp}_r{item.row}c{item.col}.png'
+        if not out_path.exists() and sum(1 for p in crop_dir.glob('*.png') if p.is_file()) >= MAX_CROPS_PER_TAG:
+            continue
         crop_ok, crop_buf = cv2.imencode('.png', cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_RGB2BGR))
         if crop_ok:
-            (crop_dir / f'{stamp}_r{item.row}c{item.col}.png').write_bytes(crop_buf.tobytes())
+            out_path.write_bytes(crop_buf.tobytes())
+
+
+def _prune_reconciled_settlement_images(settlement_dir: Path, dataset_path: Path, max_keep: int) -> None:
+    if max_keep <= 0 or not dataset_path.is_file():
+        return
+    try:
+        latest: dict[str, dict] = {}
+        for line in dataset_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            stamp = str(row.get('stamp') or '')
+            if stamp:
+                latest[stamp] = row
+        candidates: list[tuple[str, Path]] = []
+        for stamp, row in sorted(latest.items()):
+            residual = row.get('residual')
+            if row.get('reconciled') is not True or type(residual) not in (int, float) or residual != 0:
+                continue
+            raw_img = row.get('image')
+            if not raw_img:
+                continue
+            img_path = Path(raw_img)
+            if not img_path.is_file():
+                img_path = settlement_dir / img_path.name
+            if img_path.is_file():
+                candidates.append((stamp, img_path))
+        overflow = len(candidates) - max_keep
+        for _, old_path in candidates[:max(0, overflow)]:
+            old_path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def save_settlement_sample(
     data_dir: Path, stamp: str, image: np.ndarray, summary: SettlementSummary, extra_meta: dict | None = None,
+    *, max_reconciled_images: int = MAX_RECONCILED_SETTLEMENT_IMAGES,
 ) -> Path:
-    """将完整结算画面与对账结果写入数据集，未对账一致时不写裁图以防误标记污染。"""
+    """将完整结算画面与对账结果写入数据集，未对账一致时不写裁图以防误标记污染。
+
+    零残差已对账局存 JPEG 节省空间并按上限滚动清理旧图；未对账或有残差局保留无损 PNG 且不清理。
+    """
     settlement_dir = data_dir / 'settlements'
     settlement_dir.mkdir(parents=True, exist_ok=True)
-    image_path = settlement_dir / f'{stamp}.png'
-    ok, encoded = cv2.imencode('.png', cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    exact_reconciled = bool(summary.reconciled and getattr(summary, 'residual', 0) == 0)
+    if exact_reconciled:
+        image_path = settlement_dir / f'{stamp}.jpg'
+        ok, encoded = cv2.imencode(
+            '.jpg', cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85],
+        )
+    else:
+        image_path = settlement_dir / f'{stamp}.png'
+        ok, encoded = cv2.imencode('.png', cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
     if ok:
         image_path.write_bytes(encoded.tobytes())
 
@@ -612,6 +662,8 @@ def save_settlement_sample(
     dataset_path = settlement_dir / 'dataset.jsonl'
     with dataset_path.open('a', encoding='utf-8') as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+    if exact_reconciled:
+        _prune_reconciled_settlement_images(settlement_dir, dataset_path, max_reconciled_images)
     return dataset_path
 
 

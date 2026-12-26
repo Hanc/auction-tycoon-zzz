@@ -245,6 +245,7 @@ class AuctionApp(ZApplication):
             self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
             self.restore_cursor = bool(getattr(self.auction_config, 'restore_cursor', True))
             self.auto_focus_window = bool(getattr(self.auction_config, 'auto_focus_window', True))
+            self.save_debug_images = bool(getattr(self.auction_config, 'save_debug_images', False))
             self._init_match()
             self._zzz_warmup()
         except Exception as exc:
@@ -376,7 +377,10 @@ class AuctionApp(ZApplication):
         revisions.update(getattr(self.local_ai, 'asset_revisions', None) or {})
         if self.extra_atlas is not None:
             revisions['incremental_atlas_manifest'] = sha256(self.extra_atlas.manifest_sig.encode('utf-8')).hexdigest()
-        self.recorder = MatchRecorder(self.limits, asset_revisions=revisions)
+        self.recorder = MatchRecorder(
+            self.limits, asset_revisions=revisions,
+            save_debug_images=getattr(self, 'save_debug_images', False),
+        )
         self._round_observation: tuple | None = None
         self.settlement_skip_clicked = False
         self.settlement_started: float | None = None
@@ -956,7 +960,7 @@ class AuctionApp(ZApplication):
         )
         self._record_round_observation(view, frozen_board=freeze_final_board)
         clue_frames = getattr(self.recorder, 'clue_frames', None)
-        if clue_frames is not None and not view.candidate_panel:
+        if clue_frames is not None and getattr(self.recorder, 'save_debug_images', False) and not view.candidate_panel:
             clue_frames.observe(screenshot, captured_at, self._board_frame_sequence, view.phase,
                                 view.round_no or self.last_round_no, outline_stable=bool(self.stable_board),
                                 hud_origin_sequence=len(self.recorder.hud_origins) or None,
