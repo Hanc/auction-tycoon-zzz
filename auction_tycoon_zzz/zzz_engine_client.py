@@ -109,7 +109,10 @@ _interpreter: str | None = None
 _interpreter_checked = False
 _request_id = 0
 _pending: 'queue.Queue[dict]' = queue.Queue()
+_WORKER_RETRY_COOLDOWN = 30.0
 _worker_broken = False
+_worker_broken_at = 0.0
+_interpreter_missing = False
 _warned = False
 
 
@@ -187,10 +190,11 @@ def _stop_worker() -> None:
 
 
 def _start() -> bool:
-    global _proc, _worker_broken, _warned
+    global _proc, _worker_broken, _worker_broken_at, _interpreter_missing, _warned
     interpreter = _find_interpreter()
     if interpreter is None or not os.path.isfile(_WORKER):
         _worker_broken = True
+        _interpreter_missing = True
         if not _warned:
             _warned = True
             _LOGGER.warning(
@@ -209,6 +213,7 @@ def _start() -> bool:
     except Exception:
         _proc = None
         _worker_broken = True
+        _worker_broken_at = time.monotonic()
         if not _warned:
             _warned = True
             _LOGGER.warning('ZZZ 算法启动失败，继续使用原拍卖大亨算法', exc_info=True)
@@ -222,15 +227,19 @@ def _start() -> bool:
     thread = threading.Thread(target=_reader, args=(_proc,), daemon=True)
     thread.start()
     _worker_broken = False
+    _worker_broken_at = 0.0
+    _interpreter_missing = False
     return True
 
 
 def _request(op: str, payload: dict, timeout: float = 2.5) -> dict | None:
     """Send one request and wait for its matching response."""
-    global _request_id
+    global _request_id, _worker_broken
     with _call_lock:
         if _worker_broken:
-            return None
+            if _interpreter_missing or time.monotonic() - _worker_broken_at < _WORKER_RETRY_COOLDOWN:
+                return None
+            _worker_broken = False
         if _proc is None or _proc.poll() is not None:
             _stop_worker()
             if not _start() or _proc is None:

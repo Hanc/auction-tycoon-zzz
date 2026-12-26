@@ -21,7 +21,7 @@ from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 
 from .board import BoardItem, close_enclosed_dashed_items, read_board, revealed_target_item
-from .clue_policy import assess_clue, qualifies_for_final_bid_buffer, select_clue_plan
+from .clue_policy import ClueSelectionPlan, assess_clue, qualifies_for_final_bid_buffer, select_clue_plan
 from .clue_decision import record_recommendation, select_guarded
 from .config import AuctionConfig
 from .session import AuctionSession, expired_bid_button, read_research_next, research_page
@@ -301,11 +301,14 @@ class AuctionApp(ZApplication):
         ds_path = data_dir / 'settlements' / 'dataset.jsonl' if data_dir is not None else None
         self.reconciled_live_count = self._count_reconciled_matches()
         self.rival_model = fit_rival_distribution((), ds_path) if self.reconciled_live_count >= 15 else None
-        self.extra_atlas = load_incremental_atlas(data_dir)
-        self.local_ai = LocalAiBundle.load(data_dir)
-        if self.local_ai.embedder is not None:
-            log.info('本地小 AI 已就绪：嵌入后端 %s（%d 类贴图）',
-                     self.local_ai.embedder.provider, len(self.local_ai.embedder.prices))
+        if getattr(self, 'extra_atlas', None) is None or getattr(self, '_loaded_data_dir', None) != data_dir:
+            self.extra_atlas = load_incremental_atlas(data_dir)
+        if getattr(self, 'local_ai', None) is None or getattr(self, '_loaded_data_dir', None) != data_dir:
+            self.local_ai = LocalAiBundle.load(data_dir)
+            if self.local_ai.embedder is not None:
+                log.info('本地小 AI 已就绪：嵌入后端 %s（%d 类贴图）',
+                         self.local_ai.embedder.provider, len(self.local_ai.embedder.prices))
+        self._loaded_data_dir = data_dir
         self._last_runtime_sig: tuple | None = None
         self.board: tuple[BoardItem, ...] = ()
         self.visible_board: tuple[BoardItem, ...] = ()
@@ -343,11 +346,13 @@ class AuctionApp(ZApplication):
         self._zzz_clue_pick: int | None = None
         self._zzz_clue_guide: str = ''
         self._zzz_panel_key: tuple | None = None
+        self._zzz_clue_cache: tuple | None = None
         self._candidate_cache = (None, None, None)
         self.rival_highest: int | None = None
         self.last_rival_raise_at = 0.0
         self.reweighted_rival_highest: int | None = None
-        self.catalog = load_catalog()
+        if getattr(self, 'catalog', None) is None:
+            self.catalog = load_catalog()
         self.last_valuation_report: tuple | None = None
         self._extra_used = 0
         self._extra_previous = None
@@ -1125,7 +1130,8 @@ class AuctionApp(ZApplication):
         except Exception:
             log.debug('ZZZ 预热线程启动失败', exc_info=True)
 
-    def _zzz_clue_plan(self, view: View, plan, eligible, remaining: int):
+    def _zzz_clue_plan(self, view: View, plan: ClueSelectionPlan | None, eligible, remaining: int,
+                       *, tracked_slot: int | None = None, tracked_offer: int = 0):
         """Replace the clue information value and price limits with ZZZ's own.
 
         ZZZ scores every visible card (``score_clue`` + ``_bundle141``) and
@@ -1140,21 +1146,35 @@ class AuctionApp(ZApplication):
         if not raw or not view.clues or view.phase not in ('buy', 'clue'):
             return plan, None
         stage = 'buy' if view.phase == 'buy' else 'clue_bid'
-        leading = tuple(c.slot for c in view.clues if self.clue_slot is not None
-                        and c.slot == self.clue_slot and c.highest is not None
-                        and c.highest == self.clue_offer)
+        round_no = view.round_no or self.last_round_no or 0
+        spent = max(0, int(self._zzz_spend or 0))
+        tier = getattr(self, '_zzz_tier', None) or ZZZ_TIER
+        agent = getattr(self, 'zzz_agent', 'general')
+        leading = tuple(c.slot for c in view.clues if tracked_slot is not None
+                        and c.slot == tracked_slot and c.highest is not None
+                        and c.highest == tracked_offer)
         bought = tuple(c.slot for c in view.clue_cards if c.status == 'purchased')
         acquired: list[str] = []
         for row in getattr(getattr(self, 'recorder', None), 'clue_settlements', ()) or ():
             title = (row.get('title') or '').strip()
             if title and row.get('outcome') in (None, 'won') and title not in acquired:
                 acquired.append(title)
+        clue_sig = tuple((c.slot, c.text, c.price, c.highest) for c in view.clues)
+        elig_slots = tuple(c.slot for c in eligible)
+        cache_key = (
+            self.board, self.known_facts, stage, round_no, spent, tier, agent,
+            view.evidence.display_range, clue_sig, elig_slots, leading, bought,
+            tuple(acquired), remaining, self.limits.clue_budget, tracked_slot, tracked_offer,
+        )
+        cached = getattr(self, '_zzz_clue_cache', None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
         try:
             rows = zzz_algorithm.clue_scores(
                 self.board, self.known_facts, raw, view.clues, stage=stage,
-                round_num=view.round_no or self.last_round_no or 0,
-                spent=max(0, int(self._zzz_spend or 0)), tier=getattr(self, '_zzz_tier', None) or ZZZ_TIER,
-                agent_mode=getattr(self, 'zzz_agent', 'general'),
+                round_num=round_no,
+                spent=spent, tier=tier,
+                agent_mode=agent,
                 display_range=view.evidence.display_range,
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
                 acquired=acquired or None,
@@ -1201,15 +1221,16 @@ class AuctionApp(ZApplication):
         if not has_scored:
             return plan, None
         chosen = choose_clue(
-            view.clues, remaining, self.limits.clue_budget, self.clue_slot, self.clue_offer,
+            eligible, remaining, self.limits.clue_budget, tracked_slot, tracked_offer,
             priorities=priorities, price_limits=price_limits, sort_keys=sort_keys,
             enforce_priority_budget=False,
         )
-        new_plan = replace(
-            plan, chosen=chosen, assessments=assessments, priorities=priorities,
-            price_limits=price_limits, sort_keys=sort_keys, used_voi=False,
-            voi_evals={}, voi_ranking=(), legacy_ranking=(),
+        new_plan = ClueSelectionPlan(
+            chosen=chosen, assessments=assessments, voi_evals={},
+            priorities=priorities, price_limits=price_limits, sort_keys=sort_keys,
+            voi_ranking=(), legacy_ranking=(), used_voi=False,
         )
+        self._zzz_clue_cache = (cache_key, new_plan, rows)
         return new_plan, rows
 
     def _zzz_refresh_panel(self, view: View, *, final: bool) -> None:
@@ -1219,7 +1240,8 @@ class AuctionApp(ZApplication):
         ZZZ's headline/detail, the tier label and the per-card clue rows so the
         overlay shows what the advisor would show.
         """
-        if not getattr(self, 'zzz_enabled', False):
+        if (not getattr(self, 'zzz_enabled', False) or not self.limits.show_hud
+                or isinstance(getattr(self, 'hud', None), NullHud)):
             return
         stage = 'final_bid' if final else {'buy': 'buy', 'clue': 'clue_bid'}.get(view.phase, 'public')
         round_no = self.final_round_no or self.last_round_no or 0
@@ -1322,6 +1344,7 @@ class AuctionApp(ZApplication):
         self._zzz_tier_label = zzz_algorithm.tier_name(tier)
         self._zzz_key = None
         self._zzz_panel_key = None
+        self._zzz_clue_cache = None
         self._zzz_result = None
         # Quotes and adjustments already in flight were computed on the previous
         # arena's grid; keep the booked amounts but stop acting on stale targets.
@@ -2090,13 +2113,15 @@ class AuctionApp(ZApplication):
             log.info('%s仍可见，重试关闭（%d/2）', panel, attempts)
         return True
 
-    def click(self, point: tuple[int, int], captured_at: float) -> bool:
+    def click(self, point: tuple[int, int], captured_at: float,
+              *, restore_cursor: bool | None = None) -> bool:
         controller = self.ctx.controller
         if (not self.limits.auto_actions or monotonic() - captured_at > 0.9
                 or not controller.game_win.is_win_active or controller.background_mode
                 or self.ctx.run_context.is_context_pause or self.ctx.run_context.is_context_stop):
             return False
-        saved_cursor = _get_cursor_pos() if getattr(self, 'restore_cursor', True) else None
+        should_restore = getattr(self, 'restore_cursor', True) if restore_cursor is None else restore_cursor
+        saved_cursor = _get_cursor_pos() if should_restore else None
         try:
             return controller.click(Point(*point), press_time=0.03)
         finally:
@@ -2238,15 +2263,26 @@ class AuctionApp(ZApplication):
         decision_cost = active_rules().entry_fee + max(view.spend or 0, (base or 0) + self.clue_reserved)
         bid_balance = self._clue_bid_balance(view)
         bid_ceiling = min(bid_balance, self.limits.bid_limit or bid_balance)
-        plan = select_clue_plan(
-            view.clues, eligible, visible, self.board, self.known_facts, self.board_value,
-            getattr(self, 'scenario_dist', None), self.catalog, remaining,
-            self.limits.clue_budget, self.clue_slot, self.clue_offer, decision_cost=decision_cost,
-            round_no=view.round_no or self.last_round_no, phase=view.phase,
-            revealed_hv_fields=self.revealed_hv_fields,
-            active_slots=frozenset(c.slot for c in view.clue_cards if c.highest),
-            profit_floor=self.limits.profit, bid_ceiling=bid_ceiling, bid_balance=bid_balance,
-        )
+        def _select_plan(elig, rem, tracked_slot, tracked_offer, dec_cost, bal, ceil):
+            if self.zzz_enabled:
+                z_plan, z_rows = self._zzz_clue_plan(
+                    view, None, elig, rem, tracked_slot=tracked_slot, tracked_offer=tracked_offer,
+                )
+                if z_rows:
+                    return z_plan, z_rows
+            legacy = select_clue_plan(
+                view.clues, elig, visible, self.board, self.known_facts, self.board_value,
+                getattr(self, 'scenario_dist', None), self.catalog, rem,
+                self.limits.clue_budget, tracked_slot, tracked_offer, decision_cost=dec_cost,
+                round_no=view.round_no or self.last_round_no, phase=view.phase,
+                revealed_hv_fields=self.revealed_hv_fields,
+                active_slots=frozenset(c.slot for c in view.clue_cards if c.highest),
+                profit_floor=self.limits.profit, bid_ceiling=ceil, bid_balance=bal,
+            )
+            return legacy, None
+
+        plan, zzz_rows = _select_plan(eligible, remaining, self.clue_slot, self.clue_offer,
+                                      decision_cost, bid_balance, bid_ceiling)
         assessments = plan.assessments
         price_limits = plan.price_limits
         priorities = plan.priorities
@@ -2272,8 +2308,9 @@ class AuctionApp(ZApplication):
                 old_clue = next((c for c in view.clues if c.slot == self.clue_slot), None)
                 if old_clue is not None:
                     old_rej = clue_rejection(
-                        old_clue, assessments[old_clue.text][0], price_limits.get(old_clue.text),
+                        old_clue, assessments.get(old_clue.text, (0, '', 0))[0], price_limits.get(old_clue.text),
                         remaining, self.limits.clue_budget, self.clue_slot, self.clue_offer,
+                        enforce_priority_budget=not bool(zzz_rows),
                     )
                     if old_rej in ('超过信息限价', '超过线索预算', '当前证据下无需购买'):
                         abandoned_old = old_card
@@ -2322,36 +2359,21 @@ class AuctionApp(ZApplication):
                 self.board_value, self.known_facts,
                 action_id=abandoned_action_id, outcome='lost',
             )
-            plan = select_clue_plan(
-                view.clues, eligible, visible, self.board, self.known_facts, self.board_value,
-                getattr(self, 'scenario_dist', None), self.catalog, remaining,
-                self.limits.clue_budget, None, 0, decision_cost=decision_cost,
-                round_no=view.round_no or self.last_round_no, phase=view.phase,
-                revealed_hv_fields=self.revealed_hv_fields,
-                active_slots=frozenset(c.slot for c in view.clue_cards if c.highest),
-                profit_floor=self.limits.profit, bid_ceiling=bid_ceiling, bid_balance=bid_balance,
-            )
+            plan, zzz_rows = _select_plan(eligible, remaining, None, 0, decision_cost, bid_balance, bid_ceiling)
             assessments = plan.assessments
             price_limits = plan.price_limits
             priorities = plan.priorities
             clue = plan.chosen
-        zzz_rows = None
-        if self.zzz_enabled:
-            plan, zzz_rows = self._zzz_clue_plan(view, plan, eligible, remaining)
-            if zzz_rows:
-                assessments = plan.assessments
-                price_limits = plan.price_limits
-                priorities = plan.priorities
-                clue = plan.chosen
-                scored = {row['card_slot']: row for row in zzz_rows
-                          if isinstance(row, dict) and row.get('card_slot') is not None}
-                self.report(
-                    (view.phase, view.round_no, tuple((c.slot, c.price, c.text) for c in view.clues),
-                     clue.slot if clue else None),
-                    '第%s回合 ZZZ 线索评分 — %s',
-                    view.round_no or '?',
-                    ' ｜ '.join(_zzz_clue_row_text(row, scored.get(row.slot)) for row in view.clues),
-                )
+        if zzz_rows:
+            scored = {row['card_slot']: row for row in zzz_rows
+                      if isinstance(row, dict) and row.get('card_slot') is not None}
+            self.report(
+                (view.phase, view.round_no, tuple((c.slot, c.price, c.text) for c in view.clues),
+                 clue.slot if clue else None),
+                '第%s回合 ZZZ 线索评分 — %s',
+                view.round_no or '?',
+                ' ｜ '.join(_zzz_clue_row_text(row, scored.get(row.slot)) for row in view.clues),
+            )
         shadow = record_recommendation(
             view.clues, self.board, self.known_facts, view.round_no or self.last_round_no,
             view.phase, remaining, self.limits.clue_budget, plan, eligible,
@@ -3087,13 +3109,25 @@ class AuctionApp(ZApplication):
                     click_count = min(click_count, max(0, (previous_cap - view.draft) // step))
             sent_clicks = 0
             if button is not None and click_count >= 1:
-                for step_idx in range(click_count):
-                    if step_idx > 0:
-                        sleep(0.045)
-                    if self.click(button, captured_at):
-                        sent_clicks += 1
-                    else:
-                        break
+                batch_cursor = (
+                    _get_cursor_pos()
+                    if click_count > 1 and getattr(self, 'restore_cursor', True)
+                    else None
+                )
+                try:
+                    for step_idx in range(click_count):
+                        if step_idx > 0:
+                            sleep(0.045)
+                        if self.click(button, captured_at, restore_cursor=False if batch_cursor is not None else None):
+                            sent_clicks += 1
+                        else:
+                            break
+                finally:
+                    if batch_cursor is not None:
+                        try:
+                            _set_cursor_pos(batch_cursor)
+                        except Exception:
+                            pass
             if sent_clicks > 0:
                 expected = view.draft + sent_clicks * step_delta
                 self.pending_adjustment = PendingAdjustment(view.draft, expected, view.highest, monotonic(), target is None)
