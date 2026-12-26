@@ -26,6 +26,11 @@ class AuctionSettingsFlyout(AppSettingFlyout):
     def _setup_ui(self, layout):
         self.cards = {
             'auto_actions': SwitchSettingCard(icon='', title='自动购买和出价', margins=self.card_margins),
+            'restore_cursor': SwitchSettingCard(
+                icon='', title='点击后还原鼠标位置',
+                content='自动点击完成后将鼠标移回原位置，减少前台操作打扰',
+                margins=self.card_margins,
+            ),
             'continuous': SwitchSettingCard(
                 icon='', title='持续循环', content='开启自动操作后忽略循环局数，按停止键结束（默认 F10）',
                 margins=self.card_margins,
@@ -86,9 +91,11 @@ class AuctionSettingsFlyout(AppSettingFlyout):
         config = self.ctx.run_context.get_config(APP_ID, self.ctx.current_instance_idx, self.group_id)
         defaults = Limits()
         for key, card in self.cards.items():
-            if key.startswith('zzz_'):
+            if key.startswith('zzz_') or key == 'restore_cursor':
                 continue
             card.init_with_adapter(YamlConfigAdapter(config, key, default_val=getattr(defaults, key, 1 if key == 'match_count' else False)))
+        self.cards['restore_cursor'].init_with_adapter(
+            YamlConfigAdapter(config, 'restore_cursor', default_val=True))
         self.cards['zzz_enabled'].init_with_adapter(
             YamlConfigAdapter(config, 'zzz_enabled', default_val=True))
         self.cards['zzz_agent'].init_with_adapter(

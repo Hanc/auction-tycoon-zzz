@@ -24,6 +24,10 @@ class AuctionConfig(ApplicationConfig):
         return self.get('convert_collectibles', False) is True
 
     @property
+    def restore_cursor(self) -> bool:
+        return self.get('restore_cursor', True) is True
+
+    @property
     def zzz_enabled(self) -> bool:
         return self.get('zzz_enabled', True) is True
 

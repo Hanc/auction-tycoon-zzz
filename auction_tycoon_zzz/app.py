@@ -1,9 +1,11 @@
 from collections import Counter
+import ctypes
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+import sys
 from threading import Lock, Thread
 from time import monotonic, sleep, time
 
@@ -49,6 +51,25 @@ from .valuation import (EARLY_RIVAL_SIGNAL_MIN_BID, RIVAL_SIGNAL_MIN_BID, BoardV
                         summarize_distribution)
 from . import zzz_algorithm, zzz_engine_client
 from .zzz_algorithm import ZZZ_TIER
+
+
+class _CursorPoint(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+
+def _get_cursor_pos() -> tuple[int, int] | None:
+    if sys.platform != 'win32':
+        return None
+    pt = _CursorPoint()
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        return (int(pt.x), int(pt.y))
+    return None
+
+
+def _set_cursor_pos(pos: tuple[int, int]) -> None:
+    if sys.platform != 'win32':
+        return
+    ctypes.windll.user32.SetCursorPos(int(pos[0]), int(pos[1]))
 
 
 def _log_valuation_detail(message: str, *args) -> None:
@@ -221,6 +242,7 @@ class AuctionApp(ZApplication):
             self.zzz_enabled = bool(getattr(self.auction_config, 'zzz_enabled', True))
             self.zzz_agent = getattr(self.auction_config, 'zzz_agent', 'general')
             self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
+            self.restore_cursor = bool(getattr(self.auction_config, 'restore_cursor', True))
             self._init_match()
             self._zzz_warmup()
         except Exception as exc:
@@ -2036,7 +2058,15 @@ class AuctionApp(ZApplication):
                 or not controller.game_win.is_win_active or controller.background_mode
                 or self.ctx.run_context.is_context_pause or self.ctx.run_context.is_context_stop):
             return False
-        return controller.click(Point(*point), press_time=0.03)
+        saved_cursor = _get_cursor_pos() if getattr(self, 'restore_cursor', True) else None
+        try:
+            return controller.click(Point(*point), press_time=0.03)
+        finally:
+            if saved_cursor is not None:
+                try:
+                    _set_cursor_pos(saved_cursor)
+                except Exception:
+                    pass
 
     def handle_bid_rejection(self, view: View, previous: View | None, captured_at: float) -> None:
         self.last_seen = monotonic()
