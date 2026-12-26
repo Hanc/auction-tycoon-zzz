@@ -647,7 +647,7 @@ class MatchRecorder:
             payload['media_file'] = f'media/{media_name}'
         # Keep sampling off the bid and clue decision paths.
         payload['tier_trial'] = final_trial(self.final_snapshots)
-        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        out.write_text(json.dumps(payload, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
         summary_path = matches_dir / f'{self.stamp}_summary.md'
         summary_path.write_text(render_match_review(payload), encoding='utf-8')
         self._written = True

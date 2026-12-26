@@ -411,6 +411,14 @@ class AuctionApp(ZApplication):
 
     def handle_resume(self) -> None:
         super().handle_resume()
+        now = monotonic()
+        self.last_seen = now
+        self._last_focus_attempt_at = 0.0
+        self.previous = None
+        self.clue_wait_started = None
+        if getattr(self, 'settlement_started', None) is not None:
+            self.settlement_started = now
+            self.settlement_activity_at = now
         with self._hud_lock:
             self._hud_paused = False
 
