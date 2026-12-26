@@ -307,21 +307,41 @@ def parse_settlement_summary(
     winner_spend = _box_unsigned(words, 648, 475, 822, 525)
     winner_profit = _box_signed(words, 510, 570, 735, 625)
 
+    # 中文副标题未命中（如获拍亏损结局）时，优先用顶部英文主标语 BID WON / BID LOST 兜底。
+    if outcome is None:
+        if any('bidwon' in word.value for word in title_words):
+            outcome = 'won'
+        elif any(tag in word.value for word in title_words for tag in ('bidlost', 'bidiost', 'bidlose')):
+            winner_lost = (
+                (winner_profit is not None and winner_profit < 0)
+                or (blind_box_value is not None and winner_spend is not None and blind_box_value < winner_spend)
+            )
+            outcome = 'compensated' if winner_lost else 'lost'
+
     own_pnl: int | None = winner_profit if outcome == 'won' else None
     rival_pnls: list[int] = []
     slot_pnls: list[int] = []
+    has_self_slot = False
     for slot_x in SLOT_CENTERS:
         label_words = inside(words, slot_x - 45, 720, slot_x + 45, 760)
         pnl = _box_signed(words, slot_x - 62, 758, slot_x + 62, 805)
         if pnl is not None:
             slot_pnls.append(pnl)
         is_1p = any(word.value == '1p' for word in label_words)
-        if not is_1p and image is not None and slot_x == SLOT_CENTERS[0] and outcome in ('lost', 'compensated'):
+        if not is_1p and image is not None and slot_x == SLOT_CENTERS[0] and outcome != 'won':
             is_1p = player_badge(image, *SELF_BADGE_POS) == 'red'
+        if is_1p:
+            has_self_slot = True
         if outcome != 'won' and is_1p and own_pnl is None:
             own_pnl = pnl
         elif pnl is not None:
             rival_pnls.append(pnl)
+
+    # 顶部标题与英文标语均未识出时，若底部 3 个槽位均读出且不含 1p/红标，说明本人为顶部获拍者。
+    if (outcome is None and blind_box_value is not None and winner_spend is not None
+            and winner_profit is not None and len(slot_pnls) == 3 and not has_self_slot):
+        outcome = 'won'
+        own_pnl = winner_profit
 
     total_cells, items = (
         segment_settlement_items(image, match_items=match_items, embedder=embedder, diagnostics=diagnostics)
@@ -558,7 +578,7 @@ def reconcile_settlement(
     return replace(summary, reconciled=False, residual=gap)
 
 
-MAX_CROPS_PER_TAG = 5
+MAX_CROPS_PER_TAG = 2
 MAX_RECONCILED_SETTLEMENT_IMAGES = 100
 
 

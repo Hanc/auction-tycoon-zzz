@@ -114,7 +114,7 @@ def _atlas_matches(crop: np.ndarray, grade: str, width: int, height: int,
     yield from _match_atlas_arrays(crop, arrays, grade, width, height, min_features, min_matches)
 
 
-MAX_CROPS_PER_TAG = 5
+MAX_CROPS_PER_TAG = 2
 
 
 def collect_reconciled_crops(
