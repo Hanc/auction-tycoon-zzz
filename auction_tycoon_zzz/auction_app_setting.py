@@ -114,7 +114,7 @@ class AuctionSettingsFlyout(AppSettingFlyout):
         )
         self.cards['zzz_bid_strategy'] = ComboBoxSettingCard(
             icon='', title='ZZZ 终拍限价策略',
-            content='校准动态边际结合校准估价与风险区间宽控限价；可随时切回引擎原版',
+            content='校准动态边际会随上方 ZZZ 风险档位联动，结合校准估价与风险区间宽控限价；可随时切回引擎原版',
             options_list=list(BID_STRATEGY_OPTIONS), margins=self.card_margins,
         )
         for card in self.cards.values():

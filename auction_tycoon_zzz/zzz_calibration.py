@@ -23,6 +23,18 @@ MIN_TOTAL_CELLS = 90
 MAX_TOTAL_CELLS = 115
 CALIBRATION_INTRODUCED_VERSION_CODE = 78
 CACHE_FILENAME = 'zzz_calibration_cache.json'
+# 大货局引擎本身无系统性高估，按场次在常规→大货区间内线性衰减去偏量。
+_BIAS_TAPER_BOUNDS = {
+    'vip': (7_200_000, 8_800_000),
+    'mid': (3_600_000, 4_400_000),
+    'low': (1_800_000, 2_200_000),
+}
+_NORMAL_BIAS_CEILING = {
+    'vip': 7_800_000,
+    'mid': 3_900_000,
+    'low': 1_950_000,
+}
+_UNCERTAIN_BIAS_CAP_RATIO = 0.45
 
 
 @dataclass(frozen=True)
@@ -142,6 +154,9 @@ def load_zzz_calibration(
         row_tier = str(row.get('zzz_tier') or 'vip')
         if row_tier != tier:
             continue
+        # 跳过明确未进入终拍的异常局；历史数据无该字段（None）照常保留。
+        if row.get('zzz_eval_final') is False:
+            continue
         cells = _positive_int(row.get('total_cells'))
         raw_pred = _positive_int(row.get('zzz_raw_prediction'))
         if raw_pred is None:
@@ -196,7 +211,13 @@ def load_zzz_calibration(
             active=False,
         )
 
-    raw_bias = int(round(median(r['raw_pred'] - r['actual'] for r in recent)))
+    ceiling = _NORMAL_BIAS_CEILING.get(tier)
+    if ceiling is not None:
+        normal_recent = [r for r in recent if r['raw_pred'] < ceiling]
+        bias_source = normal_recent if len(normal_recent) >= max(15, min_samples * 3 // 4) else recent
+    else:
+        bias_source = recent
+    raw_bias = int(round(median(r['raw_pred'] - r['actual'] for r in bias_source)))
     clamped_bias = max(-MAX_ABS_BIAS, min(MAX_ABS_BIAS, raw_bias))
     if abs(clamped_bias) < MIN_EFFECTIVE_BIAS:
         clamped_bias = 0
@@ -208,6 +229,30 @@ def load_zzz_calibration(
     )
 
 
+def effective_calibration_bias(
+    *,
+    raw_ev: int,
+    median_bias: int,
+    tier: str = 'vip',
+    exact_priced_sum: int = 0,
+    whole_total: int | None = None,
+) -> int:
+    """按预测区间与已精确锁价占比计算当前帧实际去偏量。"""
+    if whole_total is not None or median_bias == 0:
+        return 0
+    eff = int(median_bias)
+    if eff > 0 and tier in _BIAS_TAPER_BOUNDS:
+        lo, hi = _BIAS_TAPER_BOUNDS[tier]
+        if raw_ev >= hi:
+            eff = 0
+        elif raw_ev > lo:
+            eff = int(round(eff * (hi - raw_ev) / (hi - lo)))
+    if eff > 0 and exact_priced_sum > 0:
+        uncertain = max(0, int(raw_ev) - int(exact_priced_sum))
+        eff = min(eff, int(round(_UNCERTAIN_BIAS_CAP_RATIO * uncertain)))
+    return eff
+
+
 def calibrated_margin_cap(
     *,
     cal_ev: int,
@@ -217,16 +262,25 @@ def calibrated_margin_cap(
     spend: int,
     start_bid: int,
     bid_step: int,
+    risk_mode: str = 'balanced_agg',
 ) -> int:
     """结合校准预测与原始区间宽度计算向下对齐网格的安全限价。
 
-    使用原始 ``raw_low`` 与 ``raw_upper - raw_low``，避免偏差单边截断后扭曲安全边际。
+    使用原始 ``raw_low`` 与 ``raw_upper - raw_low``，避免偏差单边截断后扭曲安全边际；
+    随 ``risk_mode`` 联动调整安全边际系数与下界封顶策略。
     """
+    step = max(1, int(bid_step))
     spread = max(0, int(raw_upper) - int(raw_low))
-    margin_bound = int(cal_ev) - int(round(0.35 * spread))
-    safe_total = min(int(raw_low), margin_bound) if int(raw_low) > 0 else margin_bound
+    if risk_mode == 'conservative':
+        margin_bound = int(cal_ev) - int(round(0.45 * spread))
+        safe_total = min(int(raw_low) - step // 2, margin_bound) if int(raw_low) > 0 else margin_bound
+    elif risk_mode == 'aggressive':
+        margin_bound = int(cal_ev) - int(round(0.22 * spread))
+        safe_total = min(int(cal_ev) - step, margin_bound)
+    else:
+        margin_bound = int(cal_ev) - int(round(0.35 * spread))
+        safe_total = min(int(raw_low), margin_bound) if int(raw_low) > 0 else margin_bound
     net_cap = safe_total - max(0, int(entry_fee)) - max(0, int(spend))
     if net_cap < int(start_bid):
         return 0
-    step = max(1, int(bid_step))
     return int(start_bid) + ((net_cap - int(start_bid)) // step) * step

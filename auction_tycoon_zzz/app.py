@@ -51,7 +51,8 @@ from .valuation import (EARLY_RIVAL_SIGNAL_MIN_BID, RIVAL_SIGNAL_MIN_BID, BoardV
                         summarize_distribution)
 from . import zzz_algorithm, zzz_engine_client
 from .zzz_algorithm import ZZZ_TIER
-from .zzz_calibration import ZzzCalibration, calibrated_margin_cap, load_zzz_calibration
+from .zzz_calibration import (ZzzCalibration, calibrated_margin_cap,
+                              effective_calibration_bias, load_zzz_calibration)
 
 
 class _CursorPoint(ctypes.Structure):
@@ -339,6 +340,7 @@ class AuctionApp(ZApplication):
         self._zzz_ready_logged: bool = False
         self._zzz_fail_logged: bool = False
         self._zzz_last_raw_ev: int | None = None
+        self._zzz_last_eval_final: bool = False
         self._zzz_cal_logged: bool = False
         # Panel display only: ZZZ's own wording, tier label and clue rows.
         self._zzz_tier: str | None = None
@@ -697,6 +699,7 @@ class AuctionApp(ZApplication):
                      'early_final': self.recorder.early_final,
                      'match_file': str(match_path) if match_path else None,
                      'zzz_raw_prediction': getattr(self, '_zzz_last_raw_ev', None),
+                     'zzz_eval_final': bool(getattr(self, '_zzz_last_eval_final', False)),
                      'zzz_tier': getattr(self, '_zzz_tier', None) or ZZZ_TIER},
                 )
                 if final_summary.reconciled:
@@ -1455,12 +1458,29 @@ class AuctionApp(ZApplication):
         raw_low = min(raw_low_in, raw_ev_total) if raw_low_in else raw_ev_total
         raw_upper = int(result.get('p85') or raw_ev_total)
         self._zzz_last_raw_ev = raw_ev_total
+        self._zzz_last_eval_final = bool(final)
 
+        exact_sum = sum(
+            int(item.exact_price)
+            for item in boards
+            if getattr(item, 'exact_price', None) is not None
+        )
         if cal_enabled and cal is not None and cal.active and cal_bias != 0:
-            cal_ev = max(500_000, raw_ev_total - cal_bias)
+            eff_bias = effective_calibration_bias(
+                raw_ev=raw_ev_total,
+                median_bias=cal_bias,
+                tier=tier,
+                exact_priced_sum=exact_sum,
+                whole_total=getattr(evidence, 'whole_total', None),
+            )
+        else:
+            eff_bias = 0
+
+        if eff_bias != 0:
+            cal_ev = max(500_000, raw_ev_total - eff_bias)
             # raw_low 已是 p15 下界，最多温和扣一半偏差以防双重扣减。
-            cal_low = max(500_000, min(cal_ev, raw_low - cal_bias // 2))
-            cal_upper = max(cal_ev, raw_upper - cal_bias)
+            cal_low = max(500_000, min(cal_ev, raw_low - eff_bias // 2))
+            cal_upper = max(cal_ev, raw_upper - eff_bias)
         else:
             cal_ev, cal_low, cal_upper = raw_ev_total, raw_low, raw_upper
 
@@ -1474,6 +1494,7 @@ class AuctionApp(ZApplication):
                 spend=spend,
                 start_bid=rules.start_bid,
                 bid_step=rules.bid_step,
+                risk_mode=risk_mode,
             )
         else:
             eff_max_bid = raw_max_bid
@@ -1481,13 +1502,13 @@ class AuctionApp(ZApplication):
         out = {'ev_total': cal_ev, 'low': cal_low,
                'max_bid': max(0, eff_max_bid), 'raw_cap': int(result.get('raw_cap') or 0),
                'upper': cal_upper,
-               'raw_ev_total': raw_ev_total, 'cal_bias': cal_bias,
+               'raw_ev_total': raw_ev_total, 'cal_bias': eff_bias,
                'box_std': int(result.get('box_std') or 0), 'round': int(result.get('eff_round') or round_no)}
         self._zzz_result = out
         if not getattr(self, '_zzz_ready_logged', False):
             self._zzz_ready_logged = True
-            if cal_enabled and cal is not None and cal.active and cal_bias != 0:
-                cal_tag = f'（原始 {raw_ev_total:,}，校准 {-cal_bias / 10_000:+.1f}万/{cal.sample_count}局）'
+            if eff_bias != 0:
+                cal_tag = f'（原始 {raw_ev_total:,}，校准 {-eff_bias / 10_000:+.1f}万/{cal.sample_count}局）'
             else:
                 cal_tag = ''
             log.info('ZZZ 算法已启用：预测 %s%s｜保守 %s｜限价 %s（%s/%s/%s）',
@@ -1822,10 +1843,11 @@ class AuctionApp(ZApplication):
         z_count = sum(item.grade == 'Z' for item in self.board)
         facts = len(self.known_facts)
         self.hud_rival_signal = False
+        raw_pred = int((getattr(self, '_zzz_result', None) or {}).get('raw_ev_total') or display_estimate[1])
         self.hud_valuation = HudSnapshot(
             evidence_level=(evidence_level(self.board) if view.phase == 'final' else ''),
             candidate_prediction=None,
-            prediction=display_estimate[1], raw_prediction=display_estimate[1],
+            prediction=display_estimate[1], raw_prediction=raw_pred,
             r2_prediction=None, r2_used=False, low=display_estimate[0], upper=upper,
             cells=board.cells, z_count=z_count, facts_count=facts,
         )
