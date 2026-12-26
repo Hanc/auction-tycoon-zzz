@@ -10,6 +10,10 @@ from .const import APP_ID
 from .strategy import Limits
 
 
+ARENA_OPTIONS = [
+    ConfigItem('富豪场', 'vip'),
+    ConfigItem('新贵场', 'mid'),
+]
 AGENT_OPTIONS = [
     ConfigItem('通用（未识别代理人）', 'general'),
     ConfigItem('星见雅', 'miyabi'),
@@ -30,6 +34,16 @@ class AuctionSettingsFlyout(AppSettingFlyout):
                 icon='', title='点击后还原鼠标位置',
                 content='自动点击完成后将鼠标移回原位置，减少前台操作打扰',
                 margins=self.card_margins,
+            ),
+            'auto_focus_window': SwitchSettingCard(
+                icon='', title='自动切回游戏前台',
+                content='游戏窗口不在前台时自动尝试切回前台继续运行；手动暂停后不会抢焦点',
+                margins=self.card_margins,
+            ),
+            'arena_tier': ComboBoxSettingCard(
+                icon='', title='循环目标场次',
+                content='多局循环在大厅匹配时选择进入的场次',
+                options_list=list(ARENA_OPTIONS), margins=self.card_margins,
             ),
             'continuous': SwitchSettingCard(
                 icon='', title='持续循环', content='开启自动操作后忽略循环局数，按停止键结束（默认 F10）',
@@ -91,11 +105,15 @@ class AuctionSettingsFlyout(AppSettingFlyout):
         config = self.ctx.run_context.get_config(APP_ID, self.ctx.current_instance_idx, self.group_id)
         defaults = Limits()
         for key, card in self.cards.items():
-            if key.startswith('zzz_') or key == 'restore_cursor':
+            if key.startswith('zzz_') or key in ('restore_cursor', 'auto_focus_window', 'arena_tier'):
                 continue
             card.init_with_adapter(YamlConfigAdapter(config, key, default_val=getattr(defaults, key, 1 if key == 'match_count' else False)))
         self.cards['restore_cursor'].init_with_adapter(
             YamlConfigAdapter(config, 'restore_cursor', default_val=True))
+        self.cards['auto_focus_window'].init_with_adapter(
+            YamlConfigAdapter(config, 'auto_focus_window', default_val=True))
+        self.cards['arena_tier'].init_with_adapter(
+            YamlConfigAdapter(config, 'arena_tier', default_val='vip'))
         self.cards['zzz_enabled'].init_with_adapter(
             YamlConfigAdapter(config, 'zzz_enabled', default_val=True))
         self.cards['zzz_agent'].init_with_adapter(

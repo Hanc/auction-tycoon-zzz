@@ -28,6 +28,15 @@ class AuctionConfig(ApplicationConfig):
         return self.get('restore_cursor', True) is True
 
     @property
+    def auto_focus_window(self) -> bool:
+        return self.get('auto_focus_window', True) is True
+
+    @property
+    def arena_tier(self) -> str:
+        value = self.get('arena_tier', 'vip')
+        return value if value in ('vip', 'mid') else 'vip'
+
+    @property
     def zzz_enabled(self) -> bool:
         return self.get('zzz_enabled', True) is True
 

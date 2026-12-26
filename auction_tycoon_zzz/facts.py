@@ -235,7 +235,7 @@ def parse_fact_details(raw: str) -> tuple[ParsedFact, ...]:
     if any(label in line for label in ('占格最多', '最高品质')):
         match = re.search(rf'价值(?:为|是|[:=])({MONEY})$', line)
         if match and (value := amount(match[1])) is not None:
-            return (ParsedFact(Fact('all', '', 'known_item', value), _is_grouped_token(match[1]), match[1]),)
+            return (ParsedFact(Fact('all', '', 'known_item', value), _is_grouped_token(match[1]), match[1], raw),)
     return ()
 
 

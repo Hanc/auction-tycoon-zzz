@@ -209,12 +209,14 @@ def choose_clue(
     clues: tuple[Clue, ...], remaining: int, budget: int, tracked_slot: int | None = None,
     reserved: int = 0, *, priorities: Mapping[str, int] | None = None, price_limits: Mapping[str, int] | None = None,
     sort_keys: Mapping[int, tuple[int, ...]] | None = None,
+    enforce_priority_budget: bool = True,
 ) -> Clue | None:
     choices = []
     for clue in clues:
-        priority = clue_priority(clue.text) if priorities is None else priorities[clue.text]
+        priority = clue_priority(clue.text) if priorities is None else priorities.get(clue.text, 0)
         limit = price_limits.get(clue.text) if price_limits is not None else None
-        if clue_rejection(clue, priority, limit, remaining, budget, tracked_slot, reserved):
+        if clue_rejection(clue, priority, limit, remaining, budget, tracked_slot, reserved,
+                          enforce_priority_budget=enforce_priority_budget):
             continue
         key = sort_keys[clue.slot] if sort_keys is not None and clue.slot in sort_keys else clue_sort_key(clue, priority)
         choices.append((key, clue))
@@ -230,14 +232,15 @@ def clue_sort_key(clue: Clue, priority: int) -> tuple[int, int, int, int]:
 
 
 def clue_rejection(clue: Clue, priority: int, price_limit: int | None, remaining: int, budget: int,
-                   tracked_slot: int | None, reserved: int) -> str | None:
+                   tracked_slot: int | None, reserved: int,
+                   *, enforce_priority_budget: bool = True) -> str | None:
     if priority == 0:
         return '当前证据下无需购买'
     if tracked_slot is not None and clue.slot != tracked_slot:
         return '本轮在跟另一张线索'
     if price_limit is not None and clue.price > price_limit:
         return '超过信息限价'
-    if clue.price > budget * min(priority, 5) // 5 or clue.price > remaining + reserved:
+    if (enforce_priority_budget and clue.price > budget * min(priority, 5) // 5) or clue.price > remaining + reserved:
         return '超过线索预算'
     if tracked_slot is not None:
         if clue.highest is None:

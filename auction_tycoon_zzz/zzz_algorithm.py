@@ -266,7 +266,8 @@ def _source_average(source: str, metric: str, group: str, scope: str) -> str | N
     return None
 
 
-def zzz_fact_texts(facts, *, precision: dict | None = None) -> list[str]:
+def zzz_fact_texts(facts, *, precision: dict | None = None,
+                   known_item_sources: dict[int, str] | None = None) -> list[str]:
     """Translate tycoon Facts into canonical clue texts understood by ZZZ.
 
     Returns only sentences whose meaning can be represented exactly; every
@@ -316,9 +317,13 @@ def zzz_fact_texts(facts, *, precision: dict | None = None) -> list[str]:
             texts.append(f'占格恰好为{group}格的藏品，其平均单件价值为{value}')
         elif scope == 'all':
             if metric == 'known_item':
-                # Tycoon merges "最高品质/占格最多/最高价值藏品的价值" into one
-                # fact; 23 of 24 observed cards were the "占格最多" variant.
-                texts.append(f'占格最多藏品的价值为{value}')
+                src = (known_item_sources or {}).get(value) or ''
+                if '最高品质' in src:
+                    texts.append(f'最高品质藏品的价值为{value}')
+                elif '最高价值' in src:
+                    texts.append(f'最高价值藏品的价值为{value}')
+                else:
+                    texts.append(f'占格最多藏品的价值为{value}')
             elif metric == 'max_price':
                 texts.append(f'最高价值藏品的价值为{value}')
             elif metric == 'count':
@@ -330,7 +335,8 @@ def compute_state(board, facts, *, round_num: int, spent: int, tier: str,
                   final: bool = False, bids: list | None = None,
                   risk_mode: str = 'conservative', agent_mode: str = 'general',
                   max_round: int | None = None, display_range: tuple[int, int] | None = None,
-                  precision: dict | None = None) -> dict | None:
+                  precision: dict | None = None,
+                  known_item_sources: dict[int, str] | None = None) -> dict | None:
     """One-shot evaluation: build state, send texts, return the ZZZ result."""
     est_low = est_high = None
     if display_range is not None:
@@ -340,7 +346,7 @@ def compute_state(board, facts, *, round_num: int, spent: int, tier: str,
         stage='final_bid' if final else 'buy', bids=bids,
         est_low=est_low, est_high=est_high,
     )
-    texts = zzz_fact_texts(facts, precision=precision)
+    texts = zzz_fact_texts(facts, precision=precision, known_item_sources=known_item_sources)
     mr = round_num if max_round is None else max_round
     return evaluate_aero(state, texts, agent_mode=agent_mode, max_round=mr,
                          tier=tier, risk_mode=risk_mode)
@@ -459,7 +465,8 @@ def panel_advice(board, facts, *, stage: str, round_num: int, spent: int, tier: 
                  agent_mode: str = 'general', risk_mode: str = 'conservative',
                  display_range: tuple[int, int] | None = None,
                  precision: dict | None = None, clues=(), bids=None,
-                 leading_slots=(), bought_slots=()) -> dict | None:
+                 leading_slots=(), bought_slots=(),
+                 known_item_sources: dict[int, str] | None = None) -> dict | None:
     """Ask ZZZ for its own panel advice: headline / detail / color / ev / clue rows.
 
     The numbers come from the same engine call the decision path uses; this only
@@ -477,6 +484,6 @@ def panel_advice(board, facts, *, stage: str, round_num: int, spent: int, tier: 
     if options and stage in ('buy', 'clue_bid'):
         state['clues' if stage == 'buy' else 'clue_bids'] = options
     return zzz.panel(
-        state, zzz_fact_texts(facts, precision=precision), agent_mode=agent_mode,
-        max_round=int(round_num or 0), tier=tier, risk_mode=risk_mode, stage=stage,
+        state, zzz_fact_texts(facts, precision=precision, known_item_sources=known_item_sources),
+        agent_mode=agent_mode, max_round=int(round_num or 0), tier=tier, risk_mode=risk_mode, stage=stage,
     )

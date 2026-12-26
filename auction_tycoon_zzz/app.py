@@ -237,12 +237,14 @@ class AuctionApp(ZApplication):
             if self.limits.auto_actions and getattr(self.auction_config, 'continuous', False) is True:
                 target = 0
             convert = self.limits.auto_actions and getattr(self.auction_config, 'convert_collectibles', False) is True
-            self.session = AuctionSession(target, convert)
+            arena_tier = getattr(self.auction_config, 'arena_tier', 'vip')
+            self.session = AuctionSession(target, convert, arena_tier=arena_tier)
             self.timeout_seconds = self.session.timeout
             self.zzz_enabled = bool(getattr(self.auction_config, 'zzz_enabled', True))
             self.zzz_agent = getattr(self.auction_config, 'zzz_agent', 'general')
             self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
             self.restore_cursor = bool(getattr(self.auction_config, 'restore_cursor', True))
+            self.auto_focus_window = bool(getattr(self.auction_config, 'auto_focus_window', True))
             self._init_match()
             self._zzz_warmup()
         except Exception as exc:
@@ -261,6 +263,9 @@ class AuctionApp(ZApplication):
         self.bought = False
         self.purchase_confirmed = False
         self.pending_purchase: PendingPurchase | None = None
+        self._buy_retry_count = 0
+        self._last_focus_attempt_at = 0.0
+        self.known_item_sources: dict[int, str] = {}
         self.clue_slot: int | None = None
         self.clue_title: str | None = None
         self.clue_offer = 0
@@ -702,8 +707,23 @@ class AuctionApp(ZApplication):
         controller = self.ctx.controller
         if not controller.is_game_window_ready:
             self._hide_hud()
-            return self.round_fail('请先进入绝区零富豪场对局')
+            return self.round_fail('请先进入绝区零拍卖对局')
         if not controller.game_win.is_win_active:
+            can_focus = (
+                getattr(self, 'auto_focus_window', True)
+                and self.limits.auto_actions
+                and not self.ctx.run_context.is_context_pause
+                and not self.ctx.run_context.is_context_stop
+            )
+            if can_focus and monotonic() - getattr(self, '_last_focus_attempt_at', 0.0) >= 3.0:
+                self._last_focus_attempt_at = monotonic()
+                try:
+                    activated = controller.game_win.active()
+                except Exception:
+                    activated = False
+                if activated:
+                    log.info('游戏窗口不在前台，已自动尝试切回前台')
+                    return self.round_wait('等待游戏窗口切回前台', wait=0.25)
             self._hide_hud()
             self.previous = None
             self.final_anchors = None
@@ -891,7 +911,7 @@ class AuctionApp(ZApplication):
         if view.phase == 'unknown' or (self.final_started and view.phase != 'final'):
             self._hide_hud()
             if monotonic() - self.last_seen > (50 if self.final_started else 35):
-                return self.round_fail('未识别到富豪场对局画面或结算')
+                return self.round_fail('未识别到拍卖对局画面或结算')
             return self.round_wait('等待可识别的拍卖画面', wait=0.15)
 
         self.last_seen = monotonic()
@@ -1124,6 +1144,11 @@ class AuctionApp(ZApplication):
                         and c.slot == self.clue_slot and c.highest is not None
                         and c.highest == self.clue_offer)
         bought = tuple(c.slot for c in view.clue_cards if c.status == 'purchased')
+        acquired: list[str] = []
+        for row in getattr(getattr(self, 'recorder', None), 'clue_settlements', ()) or ():
+            title = (row.get('title') or '').strip()
+            if title and row.get('outcome') in (None, 'won') and title not in acquired:
+                acquired.append(title)
         try:
             rows = zzz_algorithm.clue_scores(
                 self.board, self.known_facts, raw, view.clues, stage=stage,
@@ -1132,6 +1157,7 @@ class AuctionApp(ZApplication):
                 agent_mode=getattr(self, 'zzz_agent', 'general'),
                 display_range=view.evidence.display_range,
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
+                acquired=acquired or None,
                 leading_slots=leading, bought_slots=bought,
             )
         except Exception:
@@ -1144,10 +1170,16 @@ class AuctionApp(ZApplication):
         if not by_slot:
             return plan, None
         assessments, priorities, price_limits, sort_keys = {}, {}, {}, {}
+        has_scored = False
         for card in view.clues:
             row = by_slot.get(card.slot)
             if row is None:
+                assessments[card.text] = (0, 'ZZZ 未解析该线索', 0)
+                priorities[card.text] = 0
+                price_limits[card.text] = 0
+                sort_keys[card.slot] = (0, 0, 0, -card.price, -card.slot)
                 continue
+            has_scored = True
             score = float(row.get('score') or 0)
             limit = row.get('limit')
             blocked = row.get('blocked') or row.get('skip')
@@ -1166,11 +1198,12 @@ class AuctionApp(ZApplication):
                 round(score * 100),
                 -card.price, -card.slot,
             )
-        if not assessments:
+        if not has_scored:
             return plan, None
         chosen = choose_clue(
             view.clues, remaining, self.limits.clue_budget, self.clue_slot, self.clue_offer,
             priorities=priorities, price_limits=price_limits, sort_keys=sort_keys,
+            enforce_priority_budget=False,
         )
         new_plan = replace(
             plan, chosen=chosen, assessments=assessments, priorities=priorities,
@@ -1212,6 +1245,7 @@ class AuctionApp(ZApplication):
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
                 clues=cards, bids=[view.highest] if view.highest else None,
                 leading_slots=leading, bought_slots=bought,
+                known_item_sources=getattr(self, 'known_item_sources', None),
             )
         except Exception:
             log.debug('ZZZ 悬浮窗建议刷新失败', exc_info=True)
@@ -1329,6 +1363,7 @@ class AuctionApp(ZApplication):
                 final=final, risk_mode=risk_mode, agent_mode=agent,
                 display_range=evidence.display_range,
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
+                known_item_sources=getattr(self, 'known_item_sources', None),
             )
         except Exception:
             log.warning('ZZZ 桥接评估异常，回退原算法', exc_info=True)
@@ -1385,6 +1420,8 @@ class AuctionApp(ZApplication):
             # Several individual-value clues can coexist. Independent single items are not summed here.
             if fact.metric == 'known_item':
                 group = (fact.scope, str(fact.value), fact.metric)
+                if source_text:
+                    self.known_item_sources[fact.value] = source_text
             self.fact_history.setdefault(group, Counter())[fact.value] += 1
             if grouped:
                 self.fact_grouped.setdefault(group, set()).add(fact.value)
@@ -1922,6 +1959,7 @@ class AuctionApp(ZApplication):
             self.bought = False
             self.purchase_confirmed = False
             self.pending_purchase = None
+            self._buy_retry_count = 0
             self.clue_slot, self.clue_title, self.clue_offer = None, None, 0
             self.clue_action_id = None
             self.unconfirmed_clue_offer = None
@@ -2132,8 +2170,19 @@ class AuctionApp(ZApplication):
                 self.purchase_confirmed = True
                 self.report_purchase_fee(view, previous, captured_at)
             elif monotonic() - pending.sent_at > 2.5:
-                log.warning('本轮线索购买未读回结果')
+                self.clue_reserved = max(0, self.clue_reserved - pending.price)
                 self.pending_purchase = None
+                if self.highest_outline_offer is not None and self.highest_outline_offer.phase == 'buy':
+                    self.highest_outline_offer = None
+                self._buy_retry_count = getattr(self, '_buy_retry_count', 0) + 1
+                if self._buy_retry_count <= 1:
+                    self.bought = False
+                    log.warning('本轮线索购买未读回结果，释放预留并尝试重试一次')
+                    return False
+                self.bought = True
+                self.purchase_confirmed = True
+                log.warning('本轮线索购买多次未读回结果，跳过本轮买卡继续流程')
+                return True
             return self.purchase_confirmed
         if view.phase == 'buy' and view.purchases and not self.bought:
             if not stable_purchase_receipt(view, previous):
@@ -2337,9 +2386,10 @@ class AuctionApp(ZApplication):
                                 and any(old.slot == self.clue_slot and old.highest is not None
                                         and old.highest > self.clue_offer and old in previous.clues
                                         and old.price > price_limits.get(old.text, old.price) for old in eligible))
+        enforce_budget = not bool(zzz_rows)
         reasons = {}
         for row in view.clues:
-            priority, reason, _ = assessments[row.text]
+            priority, reason, _ = assessments.get(row.text, (0, '未评估', 0))
             if row == clue:
                 decision = ('模拟训练模型优选' if clue != plan.chosen else
                             '优先选择' if self.clue_slot is None else '继续跟拍')
@@ -2349,11 +2399,13 @@ class AuctionApp(ZApplication):
                 decision = '等待同一张线索刷新报价'
             else:
                 rejected = clue_rejection(row, priority, price_limits.get(row.text), remaining,
-                                          self.limits.clue_budget, self.clue_slot, self.clue_offer)
+                                          self.limits.clue_budget, self.clue_slot, self.clue_offer,
+                                          enforce_priority_budget=enforce_budget)
                 decision = rejected or '本轮排序靠后'
                 if rejected == '本轮在跟另一张线索' and old_offer_over_limit:
                     alternate_rejection = clue_rejection(row, priority, price_limits.get(row.text), remaining,
-                                                        self.limits.clue_budget, None, 0)
+                                                        self.limits.clue_budget, None, 0,
+                                                        enforce_priority_budget=enforce_budget)
                     decision = alternate_rejection or '旧卡已超信息限价，这张仍可点击，等待旧卡预留结算'
                 if rejected is None and clue is not None:
                     if plan.used_voi and plan.sort_keys is not None:
@@ -2540,7 +2592,7 @@ class AuctionApp(ZApplication):
         """
         value = self.board_value
         raw = getattr(self, '_zzz_raw', None)
-        spent = max(0, int(self._zzz_spend or 0))
+        spent = max(view.spend or 0, (self.base_spend or 0) + self.clue_reserved, int(self._zzz_spend or 0))
         advice = zzz_algorithm.rush_advice(
             self.board, self.known_facts, raw, round_num=view.round_no or 0,
             spent=spent, tier=getattr(self, '_zzz_tier', None) or ZZZ_TIER,
@@ -2555,6 +2607,10 @@ class AuctionApp(ZApplication):
                                       zzz_reason=reason)
             return False
         cap = int(advice.get('ceiling') or 0)
+        if self.limits.bid_limit > 0:
+            cap = min(cap, self.limits.bid_limit)
+        if view.balance is not None:
+            cap = min(cap, max(0, view.balance - cost))
         if cap <= 0:
             self.recorder.check_snipe(view, 'risk_limit', cells=value.cells, cap=cap)
             return False
@@ -2570,7 +2626,7 @@ class AuctionApp(ZApplication):
             return False
         if not self.click(view.snipe_button, captured_at):
             return False
-        self.snipe_pending = PendingSnipe(view.round_no, cost, cap, view.spend, view.balance, monotonic())
+        self.snipe_pending = PendingSnipe(view.round_no, cost, cap, spent, view.balance, monotonic())
         self.snipe_attempted = True
         self.recorder.record_snipe('opened', view.round_no, cost, cap)
         self._publish_hud(view, '核对提前竞拍费用')
@@ -2659,7 +2715,7 @@ class AuctionApp(ZApplication):
             if guard:
                 cap = min(cap, max(0, guard[1] - max(active_rules().entry_fee, spend) - self.limits.profit))
         snipe_cap = getattr(self, 'snipe_bid_cap', None)
-        if cap is not None and snipe_cap is not None:
+        if cap is not None and snipe_cap is not None and view.evidence.zzz_bid_value is None:
             cap = min(cap, snipe_cap)
         return cap
 

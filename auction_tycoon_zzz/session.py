@@ -42,10 +42,17 @@ def read_research_next(words, image, read_line):
             return
 
 
+_ARENA_META = {
+    'vip': ('富豪场', ('100000', '10万'), ('大众场', '新贵场'), '选择富豪场'),
+    'mid': ('新贵场', ('50000', '5万'), ('大众场', '富豪场'), '选择新贵场'),
+}
+
+
 @dataclass
 class AuctionSession:
     target: int
     convert: bool = False
+    arena_tier: str = 'vip'
     completed: int = 0
     playing: bool = False
     last_action: str = ''
@@ -101,12 +108,17 @@ class AuctionSession:
         self.finishing = self.completed == self.target and self.convert and won
         return self.target == 0 or self.completed < self.target or self.finishing
 
+    @property
+    def _arena(self):
+        return _ARENA_META.get(self.arena_tier, _ARENA_META['vip'])
+
     def returned_to_lobby(self, words, phase):
         if not self.finishing or self.last_action != '确认硬币到账':
             return False
         # Recognize the lobby without allowing the real session to start a game.
         lobby = replace(self, finishing=False, target=0)._action(words, phase)
-        return bool(lobby and lobby[0] in ('匹配', '开始', '选择富豪场')
+        select_action = self._arena[3]
+        return bool(lobby and lobby[0] in ('匹配', '开始', select_action)
                     and not any(clean(w.value) == '获得' for w in words))
 
     def observe(self, words, phase, now=None):
@@ -136,7 +148,8 @@ class AuctionSession:
         if action[0] == self.last_action and not retry and not (
                 action[0] in ('匹配', '开始', '准备', '重新匹配') and (self.requeued or elapsed >= 6)):
             return None
-        if self.last_action == '准备' and action[0] in ('选择富豪场', '匹配', '开始') and elapsed < 4:
+        select_action = self._arena[3]
+        if self.last_action == '准备' and action[0] in (select_action, '匹配', '开始') and elapsed < 4:
             return None
         if max(abs(a - b) for a, b in zip(action[1], previous[1])) <= 16:
             return action
@@ -174,7 +187,8 @@ class AuctionSession:
                 return ok
             return None
         # Daily rollover can interrupt the lobby even after room selection.
-        daily_reward = (self.last_action in ('选择富豪场', '匹配', '开始', '准备', '重新匹配')
+        select_action = self._arena[3]
+        daily_reward = (self.last_action in (select_action, '匹配', '开始', '准备', '重新匹配')
                         and any(t.replace(',', '') == '300000' and 860 <= x <= 1060
                                 and 550 <= y <= 620 for t, (x, y) in rows))
         if self.convert and (daily_reward or self.last_action in ('转换', '确认转换', '下一步', 'settled', '')):
@@ -214,10 +228,11 @@ class AuctionSession:
             if self.last_action == '准备':
                 self.requeued = True
             return None
-        rich = '富豪场' in text
-        other = '大众场' in text or '新贵场' in text
+        target_name, fee_tokens, other_names, select_action = self._arena
+        rich = target_name in text
+        other = any(name in text for name in other_names)
         fee = text.replace(',', '').replace('.', '')
-        if '入场费' in text and '100000' not in fee and '10万' not in fee:
+        if '入场费' in text and not any(tok in fee for tok in fee_tokens):
             return None
         if joined or (rich and not other):
             ready = button('准备', ('准备', '准备就绪', '确认准备'), 450)
@@ -236,6 +251,6 @@ class AuctionSession:
                               '开始挑战', '开始对局', '进入游戏', '开始'), 650, 960)
         if not match and not start:
             return None
-        if self.last_action not in ('选择富豪场', '匹配', '开始') and other:
-            return button('选择富豪场', ('富豪场',), 0)
+        if self.last_action not in (select_action, '匹配', '开始') and other:
+            return button(select_action, (target_name,), 0)
         return match or start
