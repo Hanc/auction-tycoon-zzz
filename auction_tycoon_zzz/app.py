@@ -33,7 +33,7 @@ from .hud import HudSnapshot, NullHud, create_hud, format_hud_amount
 from .item_priors import load_item_priors
 from .local_ai import LocalAiBundle, calibrated_display_prediction
 from .record_version import asset_revision
-from .recorder import MatchRecorder
+from .recorder import MatchRecorder, record_error_log
 from .revealed_matcher import load_incremental_atlas, recognize_revealed
 from .screen import (FinalRoiAnchors, Text, View, detect_bid_step, read_final_fast_view, read_view,
                      red_outline)
@@ -207,21 +207,25 @@ class AuctionApp(ZApplication):
         self.hud = NullHud()
 
     def handle_init(self) -> None:
-        super().handle_init()
-        self.limits = self.auction_config.limits
-        target = getattr(self.auction_config, 'match_count', 1)
-        if not self.limits.auto_actions or type(target) is not int or not 1 <= target <= 99:
-            target = 1
-        if self.limits.auto_actions and getattr(self.auction_config, 'continuous', False) is True:
-            target = 0
-        convert = self.limits.auto_actions and getattr(self.auction_config, 'convert_collectibles', False) is True
-        self.session = AuctionSession(target, convert)
-        self.timeout_seconds = self.session.timeout
-        self.zzz_enabled = bool(getattr(self.auction_config, 'zzz_enabled', True))
-        self.zzz_agent = getattr(self.auction_config, 'zzz_agent', 'general')
-        self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
-        self._init_match()
-        self._zzz_warmup()
+        try:
+            super().handle_init()
+            self.limits = self.auction_config.limits
+            target = getattr(self.auction_config, 'match_count', 1)
+            if not self.limits.auto_actions or type(target) is not int or not 1 <= target <= 99:
+                target = 1
+            if self.limits.auto_actions and getattr(self.auction_config, 'continuous', False) is True:
+                target = 0
+            convert = self.limits.auto_actions and getattr(self.auction_config, 'convert_collectibles', False) is True
+            self.session = AuctionSession(target, convert)
+            self.timeout_seconds = self.session.timeout
+            self.zzz_enabled = bool(getattr(self.auction_config, 'zzz_enabled', True))
+            self.zzz_agent = getattr(self.auction_config, 'zzz_agent', 'general')
+            self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
+            self._init_match()
+            self._zzz_warmup()
+        except Exception as exc:
+            self._record_error(exc, where='handle_init')
+            raise
 
     def _init_match(self) -> None:
         self._expired_prompt = None
@@ -465,6 +469,42 @@ class AuctionApp(ZApplication):
         getter = getattr(self.ctx, 'get_plugin_data_dir', None)
         return getter(APP_ID) if callable(getter) else None
 
+    def _record_error(self, exc: BaseException, *, where: str) -> Path | None:
+        data_dir = self._data_dir()
+        if data_dir is None:
+            return None
+        prev = getattr(self, 'previous', None)
+        context = {
+            'where': where,
+            'round_no': getattr(prev, 'round_no', None) or getattr(self, 'last_round_no', None),
+            'phase': getattr(prev, 'phase', None),
+            'last_phase': getattr(self, 'last_phase', None),
+            'tier': getattr(self, '_zzz_tier', None),
+            'spend': getattr(prev, 'spend', None),
+            'balance': getattr(prev, 'balance', None),
+            'facts_count': len(getattr(self, 'known_facts', ()) or ()),
+            'board_count': len(getattr(self, 'board', ()) or ()),
+            'zzz_enabled': getattr(self, 'zzz_enabled', None),
+            'zzz_agent': getattr(self, 'zzz_agent', None),
+            'zzz_risk_mode': getattr(self, 'zzz_risk_mode', None),
+        }
+        sig = (where, type(exc).__name__, str(exc))
+        now = monotonic()
+        last_sig, last_shot_at = getattr(self, '_last_error_shot', (None, 0.0))
+        save_shot = sig != last_sig or now - last_shot_at >= 10.0
+        out = record_error_log(
+            data_dir,
+            exc,
+            context=context,
+            screenshot=getattr(self, 'last_screenshot', None),
+            save_screenshot=save_shot,
+        )
+        if out is not None:
+            if save_shot:
+                self._last_error_shot = (sig, now)
+            log.error('错误报告已写入 %s', out)
+        return out
+
     def _save_runtime_state(self, spend: int | None = None) -> None:
         data_dir = self._data_dir()
         if (data_dir is None or (not getattr(self, 'runtime_restored', True)
@@ -630,6 +670,13 @@ class AuctionApp(ZApplication):
 
     @operation_node(name='读取拍卖盘面', is_start_node=True, mute=True, screenshot_before_round=False)
     def read_auction(self) -> OperationRoundResult:
+        try:
+            return self._read_auction_once()
+        except Exception as exc:
+            self._record_error(exc, where='read_auction')
+            raise
+
+    def _read_auction_once(self) -> OperationRoundResult:
         controller = self.ctx.controller
         if not controller.is_game_window_ready:
             self._hide_hud()
@@ -2475,13 +2522,13 @@ class AuctionApp(ZApplication):
         if not advice or not advice.get('eligible'):
             reason = (advice or {}).get('reason') or 'zzz_rush_unavailable'
             self.recorder.check_snipe(view, 'risk_limit', cells=value.cells, cap=None,
-                                      cost=cost, zzz_reason=reason)
+                                      zzz_reason=reason)
             return False
         cap = int(advice.get('ceiling') or 0)
         if cap <= 0:
-            self.recorder.check_snipe(view, 'risk_limit', cells=value.cells, cap=cap, cost=cost)
+            self.recorder.check_snipe(view, 'risk_limit', cells=value.cells, cap=cap)
             return False
-        self.recorder.check_snipe(view, 'eligible', cells=value.cells, cap=cap, cost=cost,
+        self.recorder.check_snipe(view, 'eligible', cells=value.cells, cap=cap,
                                   committed=spent)
         if not (self.limits.auto_actions and self.limits.auto_snipe):
             self._publish_hud(view, f'建议提前竞拍，费用 {format_hud_amount(cost)}')

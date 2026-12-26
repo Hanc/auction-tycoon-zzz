@@ -3,6 +3,7 @@ from datetime import datetime
 import base64
 import json
 from pathlib import Path
+import traceback
 from typing import Callable
 
 import cv2
@@ -518,9 +519,15 @@ class MatchRecorder:
 
     def check_snipe(self, view, reason, **signals):
         """Record gate changes without counting a check as an attempted action."""
-        row = dict(round_no=view.round_no, phase=view.phase, reason=reason,
-                   button=view.snipe_button is not None, cost=view.snipe_cost,
-                   spend=view.spend, **signals)
+        row = {
+            'round_no': view.round_no,
+            'phase': view.phase,
+            'reason': reason,
+            'button': view.snipe_button is not None,
+            'cost': view.snipe_cost,
+            'spend': view.spend,
+            **signals,
+        }
         if self.snipe_checks and self.snipe_checks[-1]['signals'] == row:
             return
         if len(self.snipe_checks) >= 96:
@@ -628,6 +635,85 @@ class MatchRecorder:
         summary_path.write_text(render_match_review(payload), encoding='utf-8')
         self._written = True
         return out
+
+
+def _prune_old_error_files(errors_dir: Path, max_entries: int) -> None:
+    if max_entries <= 0:
+        return
+    files = sorted(
+        (p for p in errors_dir.iterdir()
+         if p.is_file() and p.suffix == '.json' and p.name != 'latest_error.json'),
+        key=lambda p: p.name,
+    )
+    overflow = len(files) - max_entries
+    for old in files[:max(0, overflow)]:
+        old.unlink(missing_ok=True)
+        old.with_suffix('.png').unlink(missing_ok=True)
+
+
+def record_error_log(
+    data_dir: Path,
+    exc: BaseException,
+    *,
+    context: dict | None = None,
+    screenshot: np.ndarray | None = None,
+    save_screenshot: bool = True,
+    max_entries: int = 50,
+) -> Path | None:
+    """将插件未捕获异常写入 plugin_data/<app>/errors/，供后续排查与自动修复使用。
+
+    screenshot 遵循仓库 RGB 通道约定，保存 PNG 前转换为 BGR；全程兜底不覆盖原异常。
+    """
+    try:
+        errors_dir = data_dir / 'errors'
+        errors_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now()
+        stamp = now.strftime('%Y%m%d_%H%M%S_%f')
+        exc_type = type(exc).__name__
+        safe_type = ''.join(ch if (ch.isalnum() or ch == '_') else '_' for ch in exc_type)[:40] or 'Error'
+        screenshot_name: str | None = None
+        if save_screenshot and screenshot is not None and getattr(screenshot, 'ndim', 0) == 3:
+            try:
+                ok, encoded = cv2.imencode('.png', cv2.cvtColor(screenshot, cv2.COLOR_RGB2BGR))
+                if ok:
+                    shot_path = errors_dir / f'{stamp}_{safe_type}.png'
+                    shot_path.write_bytes(encoded.tobytes())
+                    screenshot_name = shot_path.name
+            except Exception:
+                screenshot_name = None
+
+        tb_text = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        payload = {
+            **version_fields(),
+            'at': now.isoformat(timespec='milliseconds'),
+            'error_type': exc_type,
+            'error_message': str(exc),
+            'traceback': tb_text,
+            'context': dict(context or {}),
+            'screenshot': screenshot_name,
+        }
+        out = errors_dir / f'{stamp}_{safe_type}.json'
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        out.write_text(text, encoding='utf-8')
+        (errors_dir / 'latest_error.json').write_text(text, encoding='utf-8')
+        summary = {
+            'at': payload['at'],
+            'plugin_version': payload.get('plugin_version'),
+            'plugin_version_code': payload.get('plugin_version_code'),
+            'error_type': exc_type,
+            'error_message': str(exc),
+            'where': payload['context'].get('where'),
+            'round_no': payload['context'].get('round_no'),
+            'phase': payload['context'].get('phase'),
+            'file': out.name,
+            'screenshot': screenshot_name,
+        }
+        with (errors_dir / 'errors.jsonl').open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(summary, ensure_ascii=False) + '\n')
+        _prune_old_error_files(errors_dir, max_entries)
+        return out
+    except Exception:
+        return None
 
 
 def _shown_valuation(hud: HudSnapshot | None, fallback: int | None, rival_used: bool) -> dict:
