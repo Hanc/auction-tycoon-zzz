@@ -79,6 +79,14 @@ class AuctionConfig(ApplicationConfig):
         return self.limits.auto_snipe
 
     @property
+    def learned_clues(self) -> bool:
+        return self.limits.learned_clues
+
+    @property
+    def supplemental_bid(self) -> bool:
+        return self.limits.supplemental_bid
+
+    @property
     def limits(self) -> Limits:
         defaults = Limits()
         values = {}

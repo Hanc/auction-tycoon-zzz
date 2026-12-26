@@ -259,6 +259,7 @@ class AuctionApp(ZApplication):
         self.last_round_no: int | None = None
         self.last_seen = monotonic()
         self.last_report: tuple | None = None
+        self._last_reports: dict[str, tuple] = {}
         self.base_spend: int | None = None
         self.clue_reserved = 0
         self.bought = False
@@ -2002,6 +2003,9 @@ class AuctionApp(ZApplication):
             self.final_round_no = view.round_no or self.last_round_no
         if view.phase != self.last_phase or new_round:
             self.clue_wait_started = None
+            reports = getattr(self, '_last_reports', None)
+            if reports is not None:
+                reports.clear()
         self.last_phase = view.phase
         self.final_started |= view.phase == 'final'
 
@@ -2082,12 +2086,12 @@ class AuctionApp(ZApplication):
         self.pending_purchase = None
 
     def report(self, state: tuple, message: str, *args) -> None:
-        if state and state[0] == 'clue_dual_rank':
-            if getattr(self, 'last_clue_dual_rank', None) != state:
-                self.last_clue_dual_rank = state
-                log.info(message, *args)
-            return
-        if self.last_report != state:
+        reports = getattr(self, '_last_reports', None)
+        if reports is None:
+            reports = {}
+            self._last_reports = reports
+        if reports.get(message) != state:
+            reports[message] = state
             self.last_report = state
             log.info(message, *args)
 
