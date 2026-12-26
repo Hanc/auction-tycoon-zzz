@@ -51,6 +51,7 @@ from .valuation import (EARLY_RIVAL_SIGNAL_MIN_BID, RIVAL_SIGNAL_MIN_BID, BoardV
                         summarize_distribution)
 from . import zzz_algorithm, zzz_engine_client
 from .zzz_algorithm import ZZZ_TIER
+from .zzz_calibration import ZzzCalibration, calibrated_margin_cap, load_zzz_calibration
 
 
 class _CursorPoint(ctypes.Structure):
@@ -243,6 +244,8 @@ class AuctionApp(ZApplication):
             self.zzz_enabled = bool(getattr(self.auction_config, 'zzz_enabled', True))
             self.zzz_agent = getattr(self.auction_config, 'zzz_agent', 'general')
             self.zzz_risk_mode = getattr(self.auction_config, 'zzz_risk_mode', 'conservative')
+            self.zzz_calibration = bool(getattr(self.auction_config, 'zzz_calibration', True))
+            self.zzz_bid_strategy = getattr(self.auction_config, 'zzz_bid_strategy', 'calibrated_margin')
             self.restore_cursor = bool(getattr(self.auction_config, 'restore_cursor', True))
             self.auto_focus_window = bool(getattr(self.auction_config, 'auto_focus_window', True))
             self.save_debug_images = bool(getattr(self.auction_config, 'save_debug_images', False))
@@ -335,11 +338,19 @@ class AuctionApp(ZApplication):
         self._zzz_fail_at: float = 0.0
         self._zzz_ready_logged: bool = False
         self._zzz_fail_logged: bool = False
+        self._zzz_last_raw_ev: int | None = None
+        self._zzz_cal_logged: bool = False
         # Panel display only: ZZZ's own wording, tier label and clue rows.
         self._zzz_tier: str | None = None
         # The bidding parameters are module-level, so a new match must start
         # from 富豪场 again instead of inheriting the previous match's arena.
         set_active_tier(ZZZ_TIER)
+        cal_tier = getattr(self.auction_config, 'arena_tier', ZZZ_TIER) if hasattr(self, 'auction_config') else ZZZ_TIER
+        self.zzz_cal: ZzzCalibration = (
+            load_zzz_calibration(data_dir, tier=cal_tier)
+            if (getattr(self, 'zzz_enabled', True) and getattr(self, 'zzz_calibration', True))
+            else ZzzCalibration()
+        )
         self._zzz_tier_label: str = ''
         self._zzz_headline: str = ''
         self._zzz_detail: str = ''
@@ -684,11 +695,17 @@ class AuctionApp(ZApplication):
                     final_summary,
                     {'rival_max_bid': self.recorder.rival_max_bid(),
                      'early_final': self.recorder.early_final,
-                     'match_file': str(match_path) if match_path else None},
+                     'match_file': str(match_path) if match_path else None,
+                     'zzz_raw_prediction': getattr(self, '_zzz_last_raw_ev', None),
+                     'zzz_tier': getattr(self, '_zzz_tier', None) or ZZZ_TIER},
                 )
                 if final_summary.reconciled:
                     self.reconciled_live_count = getattr(self, 'reconciled_live_count', 0) + 1
                     self.extra_atlas = load_incremental_atlas(data_dir)
+                    if getattr(self, 'zzz_enabled', True) and getattr(self, 'zzz_calibration', True):
+                        self.zzz_cal = load_zzz_calibration(
+                            data_dir, tier=getattr(self, '_zzz_tier', None) or ZZZ_TIER,
+                        )
                     meta = getattr(getattr(self, 'local_ai', None), 'meta', None) or {}
                     last_trained = int(meta.get('reconciled_live_count') or (meta.get('r3_rival') or {}).get('samples') or 0)
                     delta = self.reconciled_live_count - last_trained
@@ -1192,6 +1209,7 @@ class AuctionApp(ZApplication):
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
                 acquired=acquired or None,
                 leading_slots=leading, bought_slots=bought,
+                expected_total_cells=self._zzz_expected_cells(),
             )
         except Exception:
             log.warning('ZZZ 线索评分异常，保留原线索策略', exc_info=True)
@@ -1281,6 +1299,7 @@ class AuctionApp(ZApplication):
                 clues=cards, bids=[view.highest] if view.highest else None,
                 leading_slots=leading, bought_slots=bought,
                 known_item_sources=getattr(self, 'known_item_sources', None),
+                expected_total_cells=self._zzz_expected_cells(),
             )
         except Exception:
             log.debug('ZZZ 悬浮窗建议刷新失败', exc_info=True)
@@ -1359,6 +1378,10 @@ class AuctionApp(ZApplication):
         self._zzz_panel_key = None
         self._zzz_clue_cache = None
         self._zzz_result = None
+        if getattr(self, 'zzz_enabled', True) and getattr(self, 'zzz_calibration', True):
+            self.zzz_cal = load_zzz_calibration(self._data_dir(), tier=tier)
+        else:
+            self.zzz_cal = ZzzCalibration()
         # Quotes and adjustments already in flight were computed on the previous
         # arena's grid; keep the booked amounts but stop acting on stale targets.
         self.pending_adjustment = None
@@ -1369,6 +1392,10 @@ class AuctionApp(ZApplication):
         log.info('识别场次：%s（入场费 %s，起拍价 %s，加价步长 %s）',
                  self._zzz_tier_label, f'{rules.entry_fee:,}', f'{rules.start_bid:,}',
                  f'{rules.bid_step:,}')
+
+    def _zzz_expected_cells(self) -> int | None:
+        cal = getattr(self, 'zzz_cal', None)
+        return cal.median_total_cells if (cal is not None and cal.active) else None
 
     def _zzz_evaluate(self, evidence: Evidence, *, final: bool) -> dict | None:
         """Evaluate the current board with the ZZZ engine (cached per board).
@@ -1383,13 +1410,18 @@ class AuctionApp(ZApplication):
         spend = max(spent_base, int(getattr(self, 'snipe_spend_floor', None) or 0))
         agent = getattr(self, 'zzz_agent', 'general')
         risk_mode = getattr(self, 'zzz_risk_mode', 'conservative')
+        bid_strategy = getattr(self, 'zzz_bid_strategy', 'calibrated_margin')
+        cal_enabled = bool(getattr(self, 'zzz_calibration', True))
+        cal = getattr(self, 'zzz_cal', None)
+        expected_cells = cal.median_total_cells if (cal_enabled and cal is not None and cal.active) else None
+        cal_bias = cal.median_bias if (cal_enabled and cal is not None and cal.active) else 0
         if self._zzz_result is None and monotonic() - getattr(self, '_zzz_fail_at', 0.0) < 5.0:
             return None
         boards = self.board
         facts = self.known_facts
         tier = getattr(self, '_zzz_tier', None) or ZZZ_TIER
-        key = (boards, facts, int(round_no), spend, agent, risk_mode, tier,
-               bool(final), evidence.display_range)
+        key = (boards, facts, int(round_no), spend, agent, risk_mode, bid_strategy,
+               expected_cells, cal_bias, tier, bool(final), evidence.display_range)
         if key == self._zzz_key and self._zzz_result is not None:
             return self._zzz_result
         self._zzz_key = key
@@ -1400,6 +1432,7 @@ class AuctionApp(ZApplication):
                 display_range=evidence.display_range,
                 precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
                 known_item_sources=getattr(self, 'known_item_sources', None),
+                expected_total_cells=expected_cells,
             )
         except Exception:
             log.warning('ZZZ 桥接评估异常，回退原算法', exc_info=True)
@@ -1412,23 +1445,54 @@ class AuctionApp(ZApplication):
                 self._zzz_fail_logged = True
                 log.warning('ZZZ 引擎不可用，继续使用原拍卖大亨估值')
             return None
-        ev_total = int(result.get('ev_total') or 0)
-        low = int(result.get('p15') or 0)
-        max_bid = int(result.get('max_bid') or 0)
-        if ev_total <= 0:
+        raw_ev_total = int(result.get('ev_total') or 0)
+        raw_low_in = int(result.get('p15') or 0)
+        raw_max_bid = max(0, int(result.get('max_bid') or 0))
+        if raw_ev_total <= 0:
             self._zzz_result = None
             self._zzz_fail_at = monotonic()
             return None
-        out = {'ev_total': ev_total, 'low': min(low, ev_total) if low else ev_total,
-               'max_bid': max(0, max_bid), 'raw_cap': int(result.get('raw_cap') or 0),
-               'upper': int(result.get('p85') or ev_total),
+        raw_low = min(raw_low_in, raw_ev_total) if raw_low_in else raw_ev_total
+        raw_upper = int(result.get('p85') or raw_ev_total)
+        self._zzz_last_raw_ev = raw_ev_total
+
+        if cal_enabled and cal is not None and cal.active and cal_bias != 0:
+            cal_ev = max(500_000, raw_ev_total - cal_bias)
+            # raw_low 已是 p15 下界，最多温和扣一半偏差以防双重扣减。
+            cal_low = max(500_000, min(cal_ev, raw_low - cal_bias // 2))
+            cal_upper = max(cal_ev, raw_upper - cal_bias)
+        else:
+            cal_ev, cal_low, cal_upper = raw_ev_total, raw_low, raw_upper
+
+        if bid_strategy == 'calibrated_margin':
+            rules = active_rules()
+            eff_max_bid = calibrated_margin_cap(
+                cal_ev=cal_ev,
+                raw_low=raw_low,
+                raw_upper=raw_upper,
+                entry_fee=rules.entry_fee,
+                spend=spend,
+                start_bid=rules.start_bid,
+                bid_step=rules.bid_step,
+            )
+        else:
+            eff_max_bid = raw_max_bid
+
+        out = {'ev_total': cal_ev, 'low': cal_low,
+               'max_bid': max(0, eff_max_bid), 'raw_cap': int(result.get('raw_cap') or 0),
+               'upper': cal_upper,
+               'raw_ev_total': raw_ev_total, 'cal_bias': cal_bias,
                'box_std': int(result.get('box_std') or 0), 'round': int(result.get('eff_round') or round_no)}
         self._zzz_result = out
         if not getattr(self, '_zzz_ready_logged', False):
             self._zzz_ready_logged = True
-            log.info('ZZZ 算法已启用：预测 %s｜保守 %s｜限价 %s（%s/%s）',
-                     f'{ev_total:,}', f'{out["low"]:,}', f'{out["max_bid"]:,}',
-                     agent, risk_mode)
+            if cal_enabled and cal is not None and cal.active and cal_bias != 0:
+                cal_tag = f'（原始 {raw_ev_total:,}，校准 {-cal_bias / 10_000:+.1f}万/{cal.sample_count}局）'
+            else:
+                cal_tag = ''
+            log.info('ZZZ 算法已启用：预测 %s%s｜保守 %s｜限价 %s（%s/%s/%s）',
+                     f'{cal_ev:,}', cal_tag, f'{out["low"]:,}', f'{out["max_bid"]:,}',
+                     agent, risk_mode, bid_strategy)
         return out
 
     def collect_evidence(self, evidence: Evidence, observations: set[Fact] | tuple[ParsedFact, ...],
@@ -2638,6 +2702,7 @@ class AuctionApp(ZApplication):
             precision=getattr(getattr(self, 'recorder', None), 'fact_display_precision', None),
             fee=cost, bids=[view.highest] if view.highest else None,
             is_leading=view.leader_is_self is True, bid_quota=view.remaining,
+            expected_total_cells=self._zzz_expected_cells(),
         )
         if not advice or not advice.get('eligible'):
             reason = (advice or {}).get('reason') or 'zzz_rush_unavailable'

@@ -55,6 +55,15 @@ class AuctionConfig(ApplicationConfig):
         return value if value in ('conservative', 'balanced_agg', 'aggressive') else 'conservative'
 
     @property
+    def zzz_calibration(self) -> bool:
+        return self.get('zzz_calibration', True) is True
+
+    @property
+    def zzz_bid_strategy(self) -> str:
+        value = self.get('zzz_bid_strategy', 'calibrated_margin')
+        return value if value in ('engine', 'calibrated_margin') else 'calibrated_margin'
+
+    @property
     def auto_actions(self) -> bool:
         return self.limits.auto_actions
 

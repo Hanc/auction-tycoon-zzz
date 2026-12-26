@@ -33,6 +33,10 @@ log = logging.getLogger(__name__)
 
 # ZZZ board coordinate system: 10 rows x 12 columns = 120 cells.
 _ROWS, _COLS = 10, 12
+# Empirical engine buffer: unknown_cells <= 10 evaluates as 0 hidden cells inside ZZZ.
+_ENGINE_BLANK_BUFFER = 10
+# Empirical total cell priors (130 VIP matches average 102.7, median 102).
+_TIER_EXPECTED_TOTAL_CELLS = {'vip': 103, 'mid': 105, 'low': 105}
 # Same shape list the ZZZAuctionAdvisor vision module enumerates for dashed items.
 _ALL_SHAPES = ((1, 1), (1, 2), (2, 1), (2, 2), (2, 3),
                (3, 2), (3, 3), (3, 4), (4, 3))
@@ -77,7 +81,8 @@ def _feasible_shapes(r0: int, c0: int, black: list[list[bool]]) -> list[list[int
 def board_state(board, *, round_num: int, spent: int, tier: str,
                 stage: str = 'final_bid', bid_step: int | None = None,
                 bids: list | None = None, est_low: int | None = None,
-                est_high: int | None = None) -> dict:
+                est_high: int | None = None,
+                expected_total_cells: int | None = None) -> dict:
     """Convert an auction_tycoon board tuple into a ZZZ evaluate_board state."""
     occupied: set[tuple[int, int]] = set()
     for item in board:
@@ -117,9 +122,19 @@ def board_state(board, *, round_num: int, spent: int, tier: str,
             rec['full_info'] = True
         items.append(rec)
     known = len(occupied)
+    target_cells = (
+        expected_total_cells
+        if expected_total_cells is not None
+        else _TIER_EXPECTED_TOTAL_CELLS.get(tier)
+    )
+    eff_total = (
+        min(_ROWS * _COLS, max(90, int(target_cells)) + _ENGINE_BLANK_BUFFER)
+        if target_cells is not None
+        else _ROWS * _COLS
+    )
     zzz_board = {
         'items': items,
-        'unknown_cells': max(0, _ROWS * _COLS - known),
+        'unknown_cells': max(0, eff_total - known),
         'revealed_cells': min(_ROWS * _COLS, known),
         'has_chat_sticker': False,
     }
@@ -336,7 +351,8 @@ def compute_state(board, facts, *, round_num: int, spent: int, tier: str,
                   risk_mode: str = 'conservative', agent_mode: str = 'general',
                   max_round: int | None = None, display_range: tuple[int, int] | None = None,
                   precision: dict | None = None,
-                  known_item_sources: dict[int, str] | None = None) -> dict | None:
+                  known_item_sources: dict[int, str] | None = None,
+                  expected_total_cells: int | None = None) -> dict | None:
     """One-shot evaluation: build state, send texts, return the ZZZ result."""
     est_low = est_high = None
     if display_range is not None:
@@ -345,6 +361,7 @@ def compute_state(board, facts, *, round_num: int, spent: int, tier: str,
         board, round_num=round_num, spent=spent, tier=tier,
         stage='final_bid' if final else 'buy', bids=bids,
         est_low=est_low, est_high=est_high,
+        expected_total_cells=expected_total_cells,
     )
     texts = zzz_fact_texts(facts, precision=precision, known_item_sources=known_item_sources)
     mr = round_num if max_round is None else max_round
@@ -356,7 +373,8 @@ def rush_advice(board, facts, result, *, round_num: int, spent: int, tier: str,
                 display_range: tuple[int, int] | None = None,
                 precision: dict | None = None, fee: int = 0,
                 bids: list | None = None, is_leading: bool = False,
-                bid_quota: int | None = None) -> dict | None:
+                bid_quota: int | None = None,
+                expected_total_cells: int | None = None) -> dict | None:
     """Ask the ZZZ engine whether an early buy is worthwhile right now."""
     if not result:
         return None
@@ -365,6 +383,7 @@ def rush_advice(board, facts, result, *, round_num: int, spent: int, tier: str,
         est_low=display_range[0] if display_range else None,
         est_high=display_range[1] if display_range else None,
         bids=bids,
+        expected_total_cells=expected_total_cells,
     )
     if is_leading:
         state['is_leading'] = True
@@ -401,7 +420,8 @@ def clue_scores(board, facts, result, clues, *, stage: str, round_num: int, spen
                 tier: str, agent_mode: str = 'general',
                 display_range: tuple[int, int] | None = None,
                 precision: dict | None = None, acquired: list[str] | None = None,
-                leading_slots: tuple[int, ...] = (), bought_slots: tuple[int, ...] = ()) -> dict | None:
+                leading_slots: tuple[int, ...] = (), bought_slots: tuple[int, ...] = (),
+                expected_total_cells: int | None = None) -> dict | None:
     """Score the visible clue cards with ZZZ's own clue engine.
 
     ``stage`` is ``'buy'`` (fixed price purchase) or ``'clue_bid'`` (auction).
@@ -415,6 +435,7 @@ def clue_scores(board, facts, result, clues, *, stage: str, round_num: int, spen
         board, round_num=round_num, spent=spent, tier=tier, stage=stage,
         est_low=display_range[0] if display_range else None,
         est_high=display_range[1] if display_range else None,
+        expected_total_cells=expected_total_cells,
     )
     options = _clue_options(clues, stage=stage, leading_slots=leading_slots, bought_slots=bought_slots)
     state['clues' if stage == 'buy' else 'clue_bids'] = options
@@ -466,7 +487,8 @@ def panel_advice(board, facts, *, stage: str, round_num: int, spent: int, tier: 
                  display_range: tuple[int, int] | None = None,
                  precision: dict | None = None, clues=(), bids=None,
                  leading_slots=(), bought_slots=(),
-                 known_item_sources: dict[int, str] | None = None) -> dict | None:
+                 known_item_sources: dict[int, str] | None = None,
+                 expected_total_cells: int | None = None) -> dict | None:
     """Ask ZZZ for its own panel advice: headline / detail / color / ev / clue rows.
 
     The numbers come from the same engine call the decision path uses; this only
@@ -478,6 +500,7 @@ def panel_advice(board, facts, *, stage: str, round_num: int, spent: int, tier: 
     state = board_state(
         board, round_num=round_num, spent=spent, tier=tier, stage=stage,
         bids=bids, est_low=est_low, est_high=est_high,
+        expected_total_cells=expected_total_cells,
     )
     options = _clue_options(clues, stage=stage, leading_slots=leading_slots,
                             bought_slots=bought_slots) if clues else []

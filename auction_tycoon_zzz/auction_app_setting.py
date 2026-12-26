@@ -24,6 +24,10 @@ RISK_OPTIONS = [
     ConfigItem('平衡', 'balanced_agg'),
     ConfigItem('激进', 'aggressive'),
 ]
+BID_STRATEGY_OPTIONS = [
+    ConfigItem('校准动态边际（推荐）', 'calibrated_margin'),
+    ConfigItem('ZZZ 引擎原版限价', 'engine'),
+]
 
 
 class AuctionSettingsFlyout(AppSettingFlyout):
@@ -103,6 +107,16 @@ class AuctionSettingsFlyout(AppSettingFlyout):
             icon='', title='ZZZ 风险档位', content='保守对齐日志复现结果；激进更愿意跟价',
             options_list=list(RISK_OPTIONS), margins=self.card_margins,
         )
+        self.cards['zzz_calibration'] = SwitchSettingCard(
+            icon='', title='ZZZ 在线偏差校准',
+            content='基于本地已对账历史对局自动修正 ZZZ 估价系统性偏差（满 20 局生效）',
+            margins=self.card_margins,
+        )
+        self.cards['zzz_bid_strategy'] = ComboBoxSettingCard(
+            icon='', title='ZZZ 终拍限价策略',
+            content='校准动态边际结合校准估价与风险区间宽控限价；可随时切回引擎原版',
+            options_list=list(BID_STRATEGY_OPTIONS), margins=self.card_margins,
+        )
         for card in self.cards.values():
             layout.addWidget(card)
 
@@ -125,6 +139,10 @@ class AuctionSettingsFlyout(AppSettingFlyout):
             YamlConfigAdapter(config, 'zzz_agent', default_val='general'))
         self.cards['zzz_risk_mode'].init_with_adapter(
             YamlConfigAdapter(config, 'zzz_risk_mode', default_val='conservative'))
+        self.cards['zzz_calibration'].init_with_adapter(
+            YamlConfigAdapter(config, 'zzz_calibration', default_val=True))
+        self.cards['zzz_bid_strategy'].init_with_adapter(
+            YamlConfigAdapter(config, 'zzz_bid_strategy', default_val='calibrated_margin'))
 
 
 class AuctionAppSetting(AppSettingProvider):
